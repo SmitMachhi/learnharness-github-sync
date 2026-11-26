@@ -1,88 +1,77 @@
 # GitHub Sync for LearnHarness
 
-Zero-CLI, zero-dependency cross-device sync for [LearnHarness](https://github.com/amosblomqvist/learnharness) (`v0.7.0+`) using your own private GitHub repository over HTTPS.
+Your LearnHarness chats, knowledge graph, and flashcards, synced across devices over your own private GitHub repository.
 
-- **No `git` binary, SSH keys, or terminal needed** — talks directly to GitHub's Git Data REST API with atomic compare-and-swap commits and 0-quota ETag `304` polling.
-- **Zero runtime npm dependencies** — uses only Node built-ins (`node:crypto`, `node:zlib`, `node:fs`, `fetch`).
-- **Domain-aware 3-way merge (lossless):**
-  - `settings.json` keeps API models, `customProvider`, `claudeCode`, `dictation`, `agent.search`, and OS-specific `agent.fileAccess` folders strictly on each machine (mix Windows + macOS, Anthropic + Gemini safely).
-  - `graph/*.jsonl` merges additions from multiple devices while keeping deletions deleted (no zombie nodes).
-  - `core-plugin-data/flashcards/` merges decks, propositions, FSRS-6 reviews, and schedules while keeping `modelOverride` local.
-  - Concurrent answers to the same lesson fork losslessly into a deterministic `Copy (<device>): <title>` session instead of asking you to overwrite one device.
-- **Strict allowlist + optional end-to-end encryption:**
-  - Never touches `auth.json`, third-party `plugins/*`, `test-runs/`, `debug/`, `positions.json`, or running jobs.
-  - Optional **AES-256-GCM + `scrypt`** encryption can be enabled **before commit #1** so plaintext never enters GitHub history (file paths are bound as GCM AAD).
+## Install
 
----
+Copy your plugins directory path from **Settings → Community plugins** in LearnHarness, then clone and build into it:
 
-## Install (LearnHarness v0.7.0+)
-
-### Option 1 — Prebuilt Release ZIP (fastest)
-
-1. Download `learnharness-github-sync-v0.1.0.zip` from Releases.
-2. In LearnHarness, open **Settings → Community plugins** and copy the **Plugins directory** path.
-3. Extract the ZIP into that plugins directory so the layout is:
-   ```text
-   <plugins-directory>/github-sync/dist/manifest.json
-   ```
-4. Click **Refresh** in **Settings → Community plugins**, enable **GitHub Sync**, and open **Settings → GitHub Sync**.
-
-### Option 2 — Clone & build from source
-
-```bash
-git clone https://github.com/SmitMachhi/learnharness-github-sync "<plugins-directory>/github-sync"
+```sh
+git clone https://github.com/SmitMachhi/learnharness-github-sync.git "<plugins-directory>/github-sync"
 cd "<plugins-directory>/github-sync"
 npm ci
 npm run build
 ```
 
-Then click **Refresh** in **Settings → Community plugins** and enable **GitHub Sync**.
+Return to **Settings → Community plugins**, click **Refresh**, and enable **GitHub Sync**. No `git` binary, SSH keys, or terminal setup is required at runtime — the plugin talks directly to GitHub over HTTPS using Node's built-in libraries.
 
-### Option 3 — Develop outside the plugins directory
+To install without Node, download `learnharness-github-sync-v0.1.0.zip` from Releases and extract it into `<plugins-directory>` so `<plugins-directory>/github-sync/dist/manifest.json` exists, then refresh and enable it.
 
-```bash
+### Connect and sync
+
+Open **Settings → GitHub Sync** and connect with a Fine-Grained Personal Access Token scoped to one private repository (**Contents: Read & Write**), or sign in with a GitHub App Device Flow Client ID (`LH_GITHUB_CLIENT_ID`).
+
+Link an existing private repository (or create one) to run the first sync. On a second computer, signing in automatically discovers `learnharness-data` on your account and pulls without retyping the repository name. Use **Sync now** in the sidebar (`Mod+Shift+Y`) or Settings whenever you want to sync; unchanged checks use GitHub ETags (`304`) and spend zero API quota.
+
+On stock LearnHarness `v0.7.0`, pulling remote changes shows a **Reload window** button so you can refresh open views without interrupting work (restart LearnHarness if Flashcards data changed). When running on a build that provides `ctx.host` (`acquireHold`, `onIdle`, `notifyDataChanged`, `beforeQuit`), background idle/quit sync and live sidebar, knowledge graph, and Flashcards reloads activate automatically.
+
+Before syncing a repository that already has data on both machines, the plugin saves a full safety copy of your local files under `<plugin-data>/backups/`. Files written by a newer LearnHarness format version are refused cleanly rather than overwritten.
+
+### How conflicts and merges work
+
+Changes are merged three-way against the last synced base rather than relying on system clocks or forcing you to overwrite one device:
+
+- Chats: prefix extensions fast-forward cleanly. If two devices answer the same lesson independently, remote stays canonical and your local reply is saved as a separate deterministic session (`Copy (<device>): <title>`) with a link in **Sync notes**.
+- Knowledge graph: `graph/*.jsonl` ledgers merge additions across devices while keeping deletions deleted. `graph/source-organization.json` merges folders and placements cleanly.
+- Flashcards: decks, propositions, cue deletions, and FSRS-6 reviews merge across devices and reconcile card schedules to the latest review while keeping `modelOverride` local.
+- Settings: portable preferences sync, while `models`, `customProvider`, `claudeCode`, `dictation`, `agent.models`, `agent.search`, and `agent.fileAccess` stay strictly on each machine so different providers and Windows/macOS paths never break each other.
+
+Single files larger than 45 MiB, in-flight running jobs, and damaged local files are skipped with a warning instead of failing the sync or deleting remote copies.
+
+### Encryption and privacy
+
+Sync uses a strict allowlist (`chats/`, settled `jobs/`, `graph/`, `prompts/`, `themes/`, portable `settings.json`, `core-plugin-data/flashcards/`, and core plugin settings). It never reads or uploads `auth.json`, third-party `plugins/`, `coding-questions/test-runs/`, `graph/positions.json`, `debug/`, symlinks, or its own `credentials.json`.
+
+Optional client-side **AES-256-GCM** encryption (`scrypt` key derivation, file paths bound as GCM AAD) can be turned on before the first upload so plaintext never enters GitHub history, or toggled later via an orphan commit. File contents are encrypted on your device before upload; file paths and file sizes remain visible on GitHub. Save your passphrase safely — if forgotten, the GitHub backup cannot be decrypted. Your GitHub token and derived key stay local (`0o600`) in `<plugin-data>/credentials.json` and are never returned to the browser.
+
+### Develop outside the plugins directory
+
+To keep your checkout separate from LearnHarness's plugins folder and copy built updates safely while preserving `data/`:
+
+```sh
 npm ci
 npm run install:local -- "<plugins-directory>"
 ```
 
----
+Restart LearnHarness after replacing already-loaded plugin code.
 
-## Setup in LearnHarness
+### Prerequisites
 
-1. Open **Settings → GitHub Sync**.
-2. Sign in with a **Fine-Grained Personal Access Token** scoped to a private repo (`Contents: Read & Write`), or with a GitHub App Device Flow Client ID (`LH_GITHUB_CLIENT_ID`).
-3. Link your private repo (or create one). Optionally set an encryption passphrase **before first upload**.
-4. On your second device, sign in — if `learnharness-data` exists on your account it auto-discovers and pulls in one step.
+- LearnHarness `v0.7.0+`
+- Node.js 22+ (only required when building from source or running tests)
 
----
+### Development checks
 
-## What syncs (strict allowlist)
-
-- `chats/<id>.json`
-- `jobs/<id>.json` (settled jobs only)
-- `graph/{nodes,chains,sessions,coverage}.jsonl` and `graph/{sources,source-organization,render-settings,format}.json`
-- `prompts/**/*.md` and `themes/<id>.json`
-- `settings.json` (portable preferences only; models, providers, `claudeCode`, `dictation`, and local folders stay device-local)
-- `core-plugin-data/flashcards/` (merges decks/reviews/schedules; `modelOverride` stays local)
-- `core-plugin-data/{drawing-pad,rich-code-blocks,coding-questions}/settings.json`
-
-## Honest limits
-
-- **Stock LearnHarness `v0.7.0`:** Because stock `v0.7.0` does not yet expose host write-hold or live-reload hooks, the plugin checks session busy state before syncing and shows a 1-click **Reload window** button after pulling remote changes (restart LearnHarness if Flashcards data updated). When running on a build that provides `ctx.host` (`acquireHold`, `onIdle`, `notifyDataChanged`, `beforeQuit`), it automatically upgrades to background idle/quit sync and live UI + Flashcards reload.
-- **Single-file cap:** Files larger than 45 MiB are skipped with a warning (GitHub REST blob cap).
-- **Encryption metadata:** Optional AES-256-GCM encrypts file contents on this device (binding each file path as AAD); file paths and file sizes remain visible on GitHub.
-- **Local credentials:** Your GitHub token and derived encryption key are stored locally at `0o600` in `<plugin-data>/credentials.json` (never synced and never returned to the browser).
-
-## Development
-
-```bash
+```sh
 npm ci
 npm run typecheck
 npm test
 npm run build
-npm run package:zip   # writes release/learnharness-github-sync-v0.1.0.zip + SHA-256
+npm run package:zip
 ```
+
+The test suite covers the allowlist, 3-way domain merges, AES-256-GCM + AAD encryption, GitHub REST/Device Flow error handling, and a deterministic 3-device chaos simulator (split-brain forks, 422 compare-and-swap races, HTTP 429 retries, ETag `304` short-circuits, and mid-upload crashes).
 
 ## License
 
-[AGPL-3.0](LICENSE)
+AGPL-3.0
