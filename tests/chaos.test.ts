@@ -310,6 +310,40 @@ function makeDevice(
 }
 
 describe("3-device chaos simulator", () => {
+	it("pulls a remote update after polling first detects it", async () => {
+		const server = createFakeGitHubServer();
+		const sender = makeDevice("Sender", server);
+		const receiver = makeDevice("Receiver", server);
+		const chatPath = "chats/chat_poll.json";
+		const chat = { id: "chat_poll", title: "Sync after polling", messages: [] };
+		try {
+			await sender.ctrl.connectPat("tok_sender");
+			await sender.ctrl.createAndLinkRepo("learnharness-data");
+			sender.write(chatPath, JSON.stringify(chat));
+			assert.equal((await sender.ctrl.sync()).status, "synced");
+
+			await receiver.ctrl.connectPat("tok_receiver");
+			await receiver.ctrl.linkExistingRepo("alice/learnharness-data");
+			assert.equal((await receiver.ctrl.sync()).status, "synced");
+			assert.deepEqual(await receiver.ctrl.checkRemoteAhead(), { ahead: false });
+
+			const updatedChat = { ...chat, messages: [{ id: "m1", role: "user", content: "New message" }] };
+			sender.write(chatPath, JSON.stringify(updatedChat));
+			assert.equal((await sender.ctrl.sync()).status, "synced");
+			assert.deepEqual(await receiver.ctrl.checkRemoteAhead(), { ahead: true });
+			assert.deepEqual(await receiver.ctrl.checkRemoteAhead(), { ahead: true });
+
+			const pull = await receiver.ctrl.sync();
+			assert.equal(pull.status, "synced");
+			assert.equal(pull.changedRemote, false);
+			assert.deepEqual(JSON.parse(receiver.read(chatPath)!), updatedChat);
+			assert.deepEqual(await receiver.ctrl.checkRemoteAhead(), { ahead: false });
+		} finally {
+			sender.cleanup();
+			receiver.cleanup();
+		}
+	});
+
 	it("handles side-by-side split-brain answers, stale-tab detection, and 422 CAS push races", async () => {
 		const server = createFakeGitHubServer();
 		const dev1 = makeDevice("WinPC", server);

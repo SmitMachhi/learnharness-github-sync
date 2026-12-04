@@ -582,6 +582,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					loadedBase.integrityOk &&
 					Boolean(loadedBase.meta.commitSha) &&
 					loadedBase.meta.commitSha === state.remoteHeadSha &&
+					!state.remoteAhead &&
 					Boolean(state.remoteEtag) &&
 					!state.encryptionLocked &&
 					!state.encryptionMismatch;
@@ -949,14 +950,22 @@ export function createSyncController(deps: SyncControllerDeps) {
 		}
 		const gh = clientFor(creds.token);
 		try {
-			const head = await gh.checkRefHead(before.repo.owner, before.repo.repo, before.repo.branch, before.remoteEtag ?? undefined, signal);
+			const head = await gh.checkRefHead(
+				before.repo.owner,
+				before.repo.repo,
+				before.repo.branch,
+				before.remoteAhead ? undefined : before.remoteEtag ?? undefined,
+				signal,
+			);
 			if (head.status === "unchanged") return { ahead: readState().remoteAhead };
 			const after = readState();
-			if (running || after.remoteHeadSha !== before.remoteHeadSha) {
+			if (running || after.remoteHeadSha !== before.remoteHeadSha || !after.repo || repoKeyOf(after.repo) !== repoKeyOf(before.repo)) {
 				return { ahead: after.remoteAhead };
 			}
 			const ahead = head.status === "head" && Boolean(head.commitSha) && head.commitSha !== after.remoteHeadSha;
-			writeState({ remoteEtag: head.etag ?? null, remoteAhead: ahead });
+			// A 304 during sync reuses the applied snapshot, so its ETag must describe that snapshot.
+			const remoteEtag = head.status === "head" && head.commitSha === after.remoteHeadSha ? head.etag ?? null : null;
+			writeState({ remoteEtag, remoteAhead: ahead });
 			return { ahead };
 		} catch {
 			return { ahead: readState().remoteAhead };
