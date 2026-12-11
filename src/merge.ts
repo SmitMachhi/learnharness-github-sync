@@ -109,6 +109,9 @@ const CORE_PLUGIN_SETTINGS = new Set([
 	"core-plugin-data/coding-questions/settings.json",
 ]);
 
+/** Files their plugin reads once when the app starts, then saves whole from memory. */
+export const LOAD_ONCE_PATHS: readonly string[] = ["core-plugin-data/flashcards/flashcards.json", ...CORE_PLUGIN_SETTINGS];
+
 /** Normalize relative path to strict POSIX form; returns null if unsafe. */
 export function normalizeRelPath(raw: string): string | null {
 	if (typeof raw !== "string" || !raw || raw.length > 512) return null;

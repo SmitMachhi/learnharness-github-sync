@@ -65,6 +65,7 @@ import {
 	isJobAwaitingDelivery,
 	isJobPath,
 	isPluginDataPath,
+	LOAD_ONCE_PATHS,
 	isSettledJobContent,
 	MAX_BLOB_BYTES,
 	normalizeRelPath,
@@ -183,12 +184,41 @@ export interface SyncControllerDeps {
 	readonly now?: () => Date;
 	readonly onStateChange?: (status: PublicSyncStatus) => void;
 	readonly makeChatId?: () => string;
+	/** What plugins that read their file once at start hold in memory in this app process. */
+	readonly loadedCopies?: LoadedCopies;
+}
+
+/**
+ * Flashcards and the plugin settings files are read once when the app starts and saved
+ * whole from memory. Without host hooks nothing tells them sync rewrote the file, so their
+ * next save writes the copy they loaded. Per path, `loaded` is that copy (null: no file)
+ * and `written` is what sync last wrote there (null: deleted) in this app process.
+ */
+export interface LoadedCopies {
+	readonly loaded: Map<string, Buffer | null>;
+	readonly written: Map<string, Buffer | null>;
+}
+
+export function createLoadedCopies(): LoadedCopies {
+	return { loaded: new Map(), written: new Map() };
+}
+
+/** Kept on the Node process, so it outlives a reload of this plugin and ends when the app quits. */
+function processLoadedCopies(learningDirectory: string): LoadedCopies {
+	const key = Symbol.for("learnharness-github-sync.loaded-copies");
+	const all = ((globalThis as Record<symbol, unknown>)[key] ??= new Map<string, LoadedCopies>()) as Map<string, LoadedCopies>;
+	const dir = path.resolve(learningDirectory);
+	let copies = all.get(dir);
+	if (!copies) all.set(dir, (copies = createLoadedCopies()));
+	return copies;
 }
 
 export interface PublicSyncStatus extends SyncState {
 	readonly connected: boolean;
 	readonly busy: boolean;
 	readonly hostHooksAvailable: boolean;
+	/** Sync changed files that a running plugin only reads at start: restart to see them. */
+	readonly restartToSeePluginData: boolean;
 	readonly pendingDeviceFlow: Pick<DeviceCodeStart, "userCode" | "verificationUri" | "interval"> | null;
 }
 
@@ -375,6 +405,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 	const credFile = path.join(deps.dataDirectory, "credentials.json");
 	const baseRoot = path.join(deps.dataDirectory, "base");
 	const now = deps.now ?? (() => new Date());
+	// With host hooks the app tells plugins to reload, so their memory always matches the file.
+	const copies = deps.host ? null : (deps.loadedCopies ?? processLoadedCopies(deps.learningDirectory));
 
 	let running = false;
 	const controllerId = Symbol("github-sync-controller");
@@ -460,6 +492,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			connected: Boolean(creds.token),
 			busy: running,
 			hostHooksAvailable: Boolean(deps.host),
+			restartToSeePluginData: Boolean(copies && copies.written.size > 0),
 			pendingDeviceFlow: pendingDevice
 				? { userCode: pendingDevice.userCode, verificationUri: pendingDevice.verificationUri, interval: pendingDevice.interval }
 				: null,
@@ -889,6 +922,31 @@ export function createSyncController(deps: SyncControllerDeps) {
 					effectiveBase.delete(skipped);
 					effectiveRemote.delete(skipped);
 				}
+				// A plugin that saved over a file this sync wrote saved from the copy it loaded,
+				// so its save only means "my edits to that copy": merge it against that copy.
+				const savedOverSync = new Set<string>();
+				if (copies) {
+					for (const rel of LOAD_ONCE_PATHS) {
+						if (!copies.written.has(rel) || skippedPaths.has(rel)) continue;
+						const local = localFiles.get(rel) ?? null, written = copies.written.get(rel)!;
+						if (local === null ? written === null : written !== null && local.equals(written)) continue;
+						savedOverSync.add(rel);
+						const loaded = copies.loaded.get(rel) ?? null;
+						if (loaded) effectiveBase.set(rel, toPortableUpload(rel, loaded));
+						else effectiveBase.delete(rel);
+					}
+				}
+				/** After a sync that succeeded: record what each such plugin now holds and what sync wrote. */
+				const keepLoadedCopies = (applied: ReadonlySet<string>, writes: ReadonlyMap<string, Buffer>) => {
+					if (!copies) return;
+					for (const rel of LOAD_ONCE_PATHS) {
+						if (skippedPaths.has(rel)) continue;
+						// Until sync first writes the file, the plugin holds what is on disk.
+						if (savedOverSync.has(rel) || !copies.written.has(rel)) copies.loaded.set(rel, localFiles.get(rel) ?? null);
+						if (applied.has(rel)) copies.written.set(rel, writes.get(rel) ?? null);
+						else if (savedOverSync.has(rel)) copies.written.delete(rel);
+					}
+				};
 
 				const plan = planThreeWaySync({
 					base: effectiveBase,
@@ -919,6 +977,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 				const allWarnings = [...scanWarnings, ...secretWarnings, ...plan.warnings];
 
 				if (!doLocal && !doRemote) {
+					keepLoadedCopies(new Set(), new Map());
 					writeState({
 						remoteHeadSha: parentSha ?? state.remoteHeadSha,
 						remoteEtag: head.etag ?? state.remoteEtag,
@@ -1075,6 +1134,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 				// Step 3: Persist updated base manifest.
 				saveBase(repo, finalCommitSha, nextBase, remoteShasForBase, encryptionMeta);
 				recordPushedBase = null;
+				keepLoadedCopies(new Set(changedLocalPaths), localWrites);
 
 				const freshness = { ...state.sessionFreshness };
 				for (const [rel, buf] of nextBase) {

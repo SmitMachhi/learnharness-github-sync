@@ -20,7 +20,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { createSyncController } from "../src/backend.ts";
+import { createLoadedCopies, createSyncController, type LoadedCopies } from "../src/backend.ts";
 import { createGitHubClient, type FetchLike } from "../src/github.ts";
 import { createEncryptionMeta } from "../src/merge.ts";
 
@@ -327,7 +327,9 @@ function makeDevice(
 	fs.mkdirSync(learningDir, { recursive: true });
 	fs.mkdirSync(pluginDataDir, { recursive: true });
 	const notifiedPaths: string[][] = [];
-	const ctrl = createSyncController({
+	// One app process: what plugins loaded at start lives as long as this object.
+	const build = (loadedCopies: LoadedCopies) => createSyncController({
+		loadedCopies,
 		learningDirectory: learningDir,
 		dataDirectory: pluginDataDir,
 		dataFormats: opts.formats ?? { chat: 2, graph: 1, settings: 1 },
@@ -351,7 +353,9 @@ function makeDevice(
 		root,
 		learningDir,
 		pluginDataDir,
-		ctrl,
+		ctrl: build(createLoadedCopies()),
+		/** Quit and reopen LearnHarness: plugins load their files again from disk. */
+		restartApp() { this.ctrl = build(createLoadedCopies()); },
 		notifiedPaths,
 		write(rel: string, content: string) {
 			const full = path.join(learningDir, ...rel.split("/"));
@@ -1407,6 +1411,116 @@ describe("3-device chaos simulator", () => {
 				devA.cleanup();
 				devB.cleanup();
 			}
+		});
+
+		describe("plugins that load their file once at start", () => {
+			const CARDS = "core-plugin-data/flashcards/flashcards.json";
+			type Cards = { version: 1; revision: number; settings: Record<string, unknown>; decks: Array<{ id: string; propositionIds: string[] }>; propositions: Record<string, { id: string; version: number; cues: Array<{ id: string }> }>; reviews: Array<{ id: string; propositionId: string; cueId: string; rating: number; reviewedAt: string }>; batches: unknown[] };
+			const deck = (cards: Cards, id: string): Cards => ({
+				...cards,
+				decks: [...cards.decks, { id, propositionIds: [`p_${id}`] }],
+				propositions: { ...cards.propositions, [`p_${id}`]: { id: `p_${id}`, version: 1, cues: [{ id: `c_${id}` }] } },
+			});
+			const review = (cards: Cards, id: string, deckId: string): Cards => ({
+				...cards,
+				revision: cards.revision + 1,
+				reviews: [...cards.reviews, { id, propositionId: `p_${deckId}`, cueId: `c_${deckId}`, rating: 3, reviewedAt: "2026-12-10T12:00:00Z" }],
+			});
+			const empty: Cards = { version: 1, revision: 1, settings: { retention: 0.9 }, decks: [], propositions: {}, reviews: [], batches: [] };
+			const decksOn = (cards: string | Buffer | null | undefined) => (JSON.parse(String(cards)) as Cards).decks.map((d) => d.id).sort();
+			const reviewsOn = (cards: string | Buffer | null | undefined) => (JSON.parse(String(cards)) as Cards).reviews.map((r) => r.id).sort();
+
+			/** DevA made deck "a"; DevB made deck "b" and pulled "a" while its Flashcards kept only "b" in memory. */
+			async function pulledWhileRunning(repo: string) {
+				const server = createFakeGitHubServer();
+				const devA = makeDevice("DevA", server);
+				const devB = stockDevice("DevB", server);
+				await devA.ctrl.connectPat("tok_a");
+				await devA.ctrl.createAndLinkRepo(repo);
+				devA.write(CARDS, JSON.stringify(deck(empty, "a")));
+				await devA.ctrl.sync();
+				const inMemoryOnB = deck(empty, "b");
+				devB.write(CARDS, JSON.stringify(inMemoryOnB));
+				await devB.ctrl.connectPat("tok_b");
+				await devB.ctrl.linkExistingRepo(`alice/${repo}`);
+				await devB.ctrl.sync();
+				assert.deepEqual(decksOn(devB.read(CARDS)), ["a", "b"], "the pull landed on disk");
+				return { server, devA, devB, inMemoryOnB };
+			}
+
+			it("keeps the other device's cards when Flashcards saves the copy it loaded before the pull", async () => {
+				const { server, devA, devB, inMemoryOnB } = await pulledWhileRunning("stale-save");
+				try {
+					// One review on DevB: Flashcards saves its whole in-memory copy, without deck "a".
+					const afterReview = review(inMemoryOnB, "r_b", "b");
+					devB.write(CARDS, JSON.stringify(afterReview));
+					assert.equal((await devB.ctrl.sync()).status, "synced");
+					const remote = server.headFiles("alice", "stale-save").get(CARDS);
+					assert.deepEqual(decksOn(remote), ["a", "b"], "deck a survives on GitHub");
+					assert.deepEqual(reviewsOn(remote), ["r_b"], "the review lands");
+					assert.deepEqual(decksOn(devB.read(CARDS)), ["a", "b"]);
+					assert.equal(devB.ctrl.getStatus().restartToSeePluginData, true, "tells the user to restart");
+
+					// A second stale save, and one deck deleted in it, still count as real edits.
+					const deleted = { ...review(afterReview, "r_b2", "b"), decks: [], propositions: {} };
+					devB.write(CARDS, JSON.stringify(deleted));
+					await devB.ctrl.sync();
+					await devA.ctrl.sync();
+					assert.deepEqual(decksOn(devA.read(CARDS)), ["a"], "deck b deleted on DevB, deck a kept");
+					assert.deepEqual(reviewsOn(devA.read(CARDS)), ["r_b", "r_b2"]);
+				} finally {
+					devA.cleanup();
+					devB.cleanup();
+				}
+			});
+
+			it("treats a missing deck as deleted again once the app restarted and loaded the merged file", async () => {
+				const { server, devA, devB } = await pulledWhileRunning("restart-delete");
+				try {
+					devB.restartApp();
+					assert.equal(devB.ctrl.getStatus().restartToSeePluginData, false);
+					const loaded = JSON.parse(devB.read(CARDS)!) as Cards;
+					devB.write(CARDS, JSON.stringify({ ...loaded, revision: loaded.revision + 1, decks: loaded.decks.filter((d) => d.id !== "a") }));
+					await devB.ctrl.sync();
+					assert.deepEqual(decksOn(server.headFiles("alice", "restart-delete").get(CARDS)), ["b"]);
+					await devA.ctrl.sync();
+					assert.deepEqual(decksOn(devA.read(CARDS)), ["b"]);
+				} finally {
+					devA.cleanup();
+					devB.cleanup();
+				}
+			});
+
+			it("keeps the other device's plugin setting when a plugin saves the settings it loaded before the pull", async () => {
+				const SETTINGS = "core-plugin-data/drawing-pad/settings.json";
+				const server = createFakeGitHubServer();
+				const devA = makeDevice("DevA", server);
+				const devB = stockDevice("DevB", server);
+				const ink = { revision: 1, darkInkColor: "#ffffff", lightInkColor: "#000000", imageScale: 1 };
+				try {
+					await devA.ctrl.connectPat("tok_a");
+					await devA.ctrl.createAndLinkRepo("stale-settings");
+					devA.write(SETTINGS, JSON.stringify(ink));
+					await devA.ctrl.sync();
+					await devB.ctrl.connectPat("tok_b");
+					await devB.ctrl.linkExistingRepo("alice/stale-settings");
+					await devB.ctrl.sync();
+					devB.restartApp();
+
+					devA.write(SETTINGS, JSON.stringify({ ...ink, revision: 2, darkInkColor: "#ff0000" }));
+					await devA.ctrl.sync();
+					await devB.ctrl.sync();
+					// Drawing Pad on DevB still holds the old settings and saves one change of its own.
+					devB.write(SETTINGS, JSON.stringify({ ...ink, revision: 2, imageScale: 2 }));
+					await devB.ctrl.sync();
+					const remote = JSON.parse(server.headFiles("alice", "stale-settings").get(SETTINGS)!.toString("utf8"));
+					assert.equal(remote.darkInkColor, "#ff0000", "DevA's change survives");
+					assert.equal(remote.imageScale, 2, "DevB's change lands");
+				} finally {
+					devA.cleanup();
+					devB.cleanup();
+				}
+			});
 		});
 	});
 });

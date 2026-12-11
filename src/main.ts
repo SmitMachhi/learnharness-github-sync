@@ -20,6 +20,7 @@ import type { PublicSyncStatus, SyncRunResult } from "./backend.ts";
 const SYNC_ICON =
 	'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
 const PAT_CREATE_URL = "https://github.com/settings/personal-access-tokens/new";
+const RESTART_NOTE = "Flashcards or plugin settings from your other computer are saved here. Restart LearnHarness to see them. You can keep studying until then; nothing gets lost.";
 const ENC_HONEST_NOTE = "File contents are encrypted on this device before upload (file paths and sizes remain visible on GitHub).";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -203,7 +204,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 								"p",
 								"lh-sync-muted",
 								result.touchesPluginData
-									? "Reload this window to show updated chats and graph. Restart LearnHarness to refresh Flashcards caches."
+									? `Reload this window to show updated chats and graph. ${RESTART_NOTE}`
 									: "Reload this window to show updated chats and graph.",
 							),
 						);
@@ -468,9 +469,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					el(
 						"p",
 						"lh-sync-muted",
-						pendingReload.touchesPluginData
-							? "Synced updates are on disk. Reload this window to refresh chats/graph (restart LearnHarness to refresh Flashcards)."
-							: "Synced updates are on disk. Reload this window to show the latest chats and graph.",
+						"Synced updates are on disk. Reload this window to show the latest chats and graph.",
 					),
 				);
 				const reloadSlot = el("div");
@@ -481,6 +480,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					onClick: () => window.location.reload(),
 				}, { signal: childSignal });
 				card.append(reloadBox);
+			}
+
+			if (s.restartToSeePluginData) {
+				const restartBox = el("div", "lh-sync-banner");
+				restartBox.append(el("p", "lh-sync-muted", RESTART_NOTE));
+				card.append(restartBox);
 			}
 
 			if (s.encryptionMismatch) {

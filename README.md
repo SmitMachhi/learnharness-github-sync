@@ -34,6 +34,8 @@ Needs LearnHarness 0.7.0 or newer.
 - **Every minute:** asks GitHub "anything new?". GitHub answers from cache, so this costs no API quota.
 - **Any time:** click **Sync now** or press `Mod+Shift+Y`.
 
+Flashcard reviews on their own don't start one. They go up with the next sync.
+
 ### How it writes your data
 
 Pulled changes go straight into your LearnHarness data folder. LearnHarness has no official way for plugins to pause the app, so GitHub Sync does its own check right before each write:
@@ -44,7 +46,7 @@ Pulled changes go straight into your LearnHarness data folder. LearnHarness has 
 
 The check and the file swap happen in one step, so app saves cannot land in between. If any check fails, GitHub Sync writes nothing and retries at the next quiet moment. Each push adds one commit to your repository, so GitHub history keeps earlier versions. Turning encryption on or off starts that history fresh.
 
-After pull, click **Reload window** to see the changes. If Flashcards changed, restart LearnHarness.
+After pull, click **Reload window** to see new chats and graph. Flashcards and plugin settings from your other computer show after you restart LearnHarness, because those plugins read their files only at start. You can keep studying until then: sync merges your reviews with the other computer's cards, so nothing gets lost.
 
 ## Two computers, same lesson
 
