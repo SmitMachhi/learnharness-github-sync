@@ -949,4 +949,34 @@ describe("3-device chaos simulator", () => {
 			dev.cleanup();
 		}
 	});
+
+	it("never uploads this device's files in plain text while switching encryption on", async () => {
+		const server = createFakeGitHubServer();
+		const devA = makeDevice("DevA", server);
+		const devB = makeDevice("DevB", server);
+		try {
+			await devA.ctrl.connectPat("tok_a");
+			await devA.ctrl.createAndLinkRepo("plain-switch");
+			devA.write("chats/c1.json", JSON.stringify({ id: "c1", title: "Peer chat", messages: [] }));
+			await devA.ctrl.sync();
+			await devB.ctrl.connectPat("tok_b");
+			await devB.ctrl.linkExistingRepo("alice/plain-switch");
+			devB.write("chats/c2.json", JSON.stringify({ id: "c2", title: "Secret", messages: [] }));
+
+			await devB.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" });
+			assert.equal(devB.ctrl.getStatus().encryptionEnabled, true);
+			const head = server.headFiles("alice", "plain-switch");
+			assert.equal(head.has("chats/c2.json"), true, "pushed once encrypted");
+			assert.equal(head.has("chats/c1.json"), true, "the peer's chat stays on GitHub");
+			assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "Peer chat", "the peer's data was pulled first");
+			for (const repo of server.repos.values()) {
+				for (const blob of repo.blobs.values()) {
+					assert.equal(blob.toString("utf8").includes("Secret"), false, "no blob ever held the chat in plain text");
+				}
+			}
+		} finally {
+			devA.cleanup();
+			devB.cleanup();
+		}
+	});
 });

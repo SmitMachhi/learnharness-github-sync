@@ -563,6 +563,9 @@ export function createSyncController(deps: SyncControllerDeps) {
 		skipHold?: boolean;
 		initialEncryption?: { meta: EncryptionMeta; key: Buffer };
 		orphanReset?: { encryption?: EncryptionMeta; key?: Buffer; expectedHeadSha?: string | null };
+		/** Bring GitHub's changes here but push nothing: used right before turning encryption on,
+		 *  so this device's files never reach GitHub in plain text on the way. */
+		pullOnly?: boolean;
 	} = {}): Promise<SyncRunResult> {
 		if (running) {
 			return { status: "busy", message: "Another sync is already running.", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
@@ -676,7 +679,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 							writeState({ encryptionEnabled: true, encryptionLocked: true, encryptionMismatch: false, lastError: null });
 							return { status: "locked", message: "Enter your encryption passphrase to unlock this repository.", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
 						}
-					} else if (!remoteManifest?.encryption?.enabled && state.encryptionEnabled && !options.orphanReset) {
+					} else if (!remoteManifest?.encryption?.enabled && state.encryptionEnabled && !options.orphanReset && !options.pullOnly) {
 						writeState({ encryptionMismatch: true, lastError: "This repository is now unencrypted on GitHub, while this device expects encryption." });
 						throw new Error("This repository is now unencrypted on GitHub, while this device expects encryption.");
 					}
@@ -810,7 +813,16 @@ export function createSyncController(deps: SyncControllerDeps) {
 				// Pre-upload encryption applies on an empty repository so commit #1 is already ciphertext.
 				const useInitialEncryption = Boolean(options.initialEncryption && !parentSha);
 				const doLocal = plan.changedLocal;
-				const doRemote = plan.changedRemote || (!parentSha && (plan.nextBase.size > 0 || useInitialEncryption));
+				const doRemote = !options.pullOnly && (plan.changedRemote || (!parentSha && (plan.nextBase.size > 0 || useInitialEncryption)));
+				if (options.pullOnly && plan.changedRemote) {
+					// Nothing is pushed, so the base keeps GitHub's version of each file that would
+					// have gone up: the next push (encrypted) still sees this device's change.
+					for (const rel of [...plan.remoteWrites.keys(), ...plan.remoteDeletes]) {
+						const remote = effectiveRemote.get(rel);
+						if (remote) plan.nextBase.set(rel, remote);
+						else plan.nextBase.delete(rel);
+					}
+				}
 				const allWarnings = [...scanWarnings, ...secretWarnings, ...plan.warnings];
 
 				if (!doLocal && !doRemote) {
@@ -835,7 +847,9 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 				const encryptionMeta = useInitialEncryption
 					? options.initialEncryption!.meta
-					: (remoteManifest?.encryption ?? (state.encryptionEnabled ? loadedBase.meta.encryption : undefined));
+					: options.pullOnly
+						? remoteManifest?.encryption
+						: (remoteManifest?.encryption ?? (state.encryptionEnabled ? loadedBase.meta.encryption : undefined));
 				const encKey = useInitialEncryption
 					? options.initialEncryption!.key
 					: (encryptionMeta && creds.encryptionKey ? Buffer.from(creds.encryptionKey, "base64") : undefined);
@@ -1180,7 +1194,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					}
 					const { meta, key } = createEncryptionMeta(pass);
 					if (head.status === "head") {
-						const pre = await runSyncCore({ signal: opSignal, skipHold: true });
+						const pre = await runSyncCore({ signal: opSignal, skipHold: true, pullOnly: true });
 						if (pre.status !== "synced" && pre.status !== "up-to-date") {
 							throw new Error(pre.message || "Finish current work before enabling encryption.");
 						}
