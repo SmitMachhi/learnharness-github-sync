@@ -925,4 +925,28 @@ describe("3-device chaos simulator", () => {
 			devB.cleanup();
 		}
 	});
+
+	it("uses a new encryption key saved before the push when the app stopped before keeping it", async () => {
+		const server = createFakeGitHubServer();
+		const dev = makeDevice("Dev", server);
+		try {
+			await dev.ctrl.connectPat("tok");
+			await dev.ctrl.createAndLinkRepo("pending-key");
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			await dev.ctrl.sync();
+			await dev.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" });
+			// Rewind credentials to the moment after the push and before the key was kept.
+			const credFile = path.join(dev.pluginDataDir, "credentials.json");
+			const creds = JSON.parse(fs.readFileSync(credFile, "utf8")) as Record<string, string>;
+			fs.writeFileSync(credFile, JSON.stringify({ token: creds.token, pendingEncryptionKey: creds.encryptionKey }));
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "Two", messages: [] }));
+			const result = await dev.ctrl.sync();
+			assert.equal(result.status, "synced", "no passphrase needed");
+			const after = JSON.parse(fs.readFileSync(credFile, "utf8")) as Record<string, string>;
+			assert.equal(after.encryptionKey, creds.encryptionKey);
+			assert.equal(after.pendingEncryptionKey, undefined);
+		} finally {
+			dev.cleanup();
+		}
+	});
 });

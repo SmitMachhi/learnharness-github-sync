@@ -118,6 +118,9 @@ interface StoredCredentials {
 	token?: string;
 	/** Base64-encoded 32-byte derived encryption key (0o600 local only; never uploaded). */
 	encryptionKey?: string;
+	/** A new key saved before the push that starts using it, promoted once GitHub has it.
+	 *  If the app stops between the two, the next sync promotes it instead of locking. */
+	pendingEncryptionKey?: string;
 }
 
 interface StoredBaseMeta {
@@ -390,6 +393,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		const next = { ...readCreds(), ...patch };
 		if (next.token === undefined) delete next.token;
 		if (next.encryptionKey === undefined) delete next.encryptionKey;
+		if (next.pendingEncryptionKey === undefined) delete next.pendingEncryptionKey;
 		atomicWriteFile(credFile, `${JSON.stringify(next, null, "\t")}\n`, 0o600);
 	}
 
@@ -564,7 +568,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			return { status: "busy", message: "Another sync is already running.", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
 		}
 		const state = readState();
-		const creds = readCreds();
+		let creds = readCreds();
 		if (!creds.token || !state.repo) {
 			throw new Error("Connect GitHub and choose a sync repository first.");
 		}
@@ -656,7 +660,17 @@ export function createSyncController(deps: SyncControllerDeps) {
 						assertCompatibleManifest(remoteManifest, deps.dataFormats);
 					}
 
-					const localKey = options.orphanReset?.key ?? (creds.encryptionKey ? Buffer.from(creds.encryptionKey, "base64") : undefined);
+					let localKey = options.orphanReset?.key ?? (creds.encryptionKey ? Buffer.from(creds.encryptionKey, "base64") : undefined);
+					if (remoteManifest?.encryption?.enabled && !options.orphanReset && creds.pendingEncryptionKey &&
+						(!localKey || !verifyKeyMatchesMeta(localKey, remoteManifest.encryption))) {
+						// The app stopped after pushing with a new key but before saving it as current.
+						const pending = Buffer.from(creds.pendingEncryptionKey, "base64");
+						if (verifyKeyMatchesMeta(pending, remoteManifest.encryption)) {
+							writeCreds({ encryptionKey: creds.pendingEncryptionKey, pendingEncryptionKey: undefined });
+							creds = readCreds();
+							localKey = pending;
+						}
+					}
 					if (remoteManifest?.encryption?.enabled && !options.orphanReset) {
 						if (!localKey || !verifyKeyMatchesMeta(localKey, remoteManifest.encryption)) {
 							writeState({ encryptionEnabled: true, encryptionLocked: true, encryptionMismatch: false, lastError: null });
@@ -852,6 +866,10 @@ export function createSyncController(deps: SyncControllerDeps) {
 						device: state.deviceName,
 					};
 					uploads.set(SYNC_MANIFEST_PATH, Buffer.from(`${JSON.stringify(manifestObj, null, "\t")}\n`));
+					if (useInitialEncryption && encKey) {
+						// Kept before the push, so a stop right after it never locks this device out.
+						writeCreds({ pendingEncryptionKey: encKey.toString("base64") });
+					}
 					try {
 						const committed = await gh.commitChanges({
 							owner: repo.owner,
@@ -877,7 +895,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 				}
 
 				if (useInitialEncryption && encKey) {
-					writeCreds({ encryptionKey: encKey.toString("base64") });
+					writeCreds({ encryptionKey: encKey.toString("base64"), pendingEncryptionKey: undefined });
 				}
 
 				// Preserve prior remoteBlobSha for skipped paths so blob cache is never poisoned.
@@ -1168,6 +1186,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 						}
 					}
 					const expectedHeadSha = readState().remoteHeadSha ?? (head.status === "head" ? head.commitSha ?? null : null);
+					// Kept before the push, so a stop right after it never locks this device out.
+					writeCreds({ pendingEncryptionKey: key.toString("base64") });
 					const result = await runSyncCore({
 						signal: opSignal,
 						skipHold: true,
@@ -1176,7 +1196,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					if (result.status !== "synced") {
 						throw new Error(result.message || "Could not enable encryption right now.");
 					}
-					writeCreds({ encryptionKey: key.toString("base64") });
+					writeCreds({ encryptionKey: key.toString("base64"), pendingEncryptionKey: undefined });
 					return { enabled: true };
 				} else {
 					const pre = await runSyncCore({ signal: opSignal, skipHold: true });
@@ -1192,7 +1212,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					if (result.status !== "synced") {
 						throw new Error(result.message || "Could not disable encryption right now.");
 					}
-					writeCreds({ encryptionKey: undefined });
+					writeCreds({ encryptionKey: undefined, pendingEncryptionKey: undefined });
 					return { enabled: false };
 				}
 			} finally {
@@ -1253,7 +1273,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		},
 
 		async acceptUnencryptedRemote(signal?: AbortSignal) {
-			writeCreds({ encryptionKey: undefined });
+			writeCreds({ encryptionKey: undefined, pendingEncryptionKey: undefined });
 			writeState({ encryptionEnabled: false, encryptionLocked: false, encryptionMismatch: false, lastError: null });
 			return runSyncCore({ signal });
 		},
@@ -1270,7 +1290,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 		disconnect() {
 			pendingDevice = null;
-			writeCreds({ token: undefined, encryptionKey: undefined });
+			writeCreds({ token: undefined, encryptionKey: undefined, pendingEncryptionKey: undefined });
 			fs.rmSync(baseRoot, { recursive: true, force: true });
 			return writeState({
 				repo: null,
