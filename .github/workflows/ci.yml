@@ -3,11 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*.*.*"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # only used by the release step on tags
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,4 +25,22 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - run: npm run build
+      - run: npm run package:zip
+
+      # The same checks Browse → Install runs, from the latest LearnHarness release.
+      - name: Check the ZIP with LearnHarness's own catalog code
+        run: |
+          app_tag=$(gh release view -R amosblomqvist/learnharness --json tagName -q .tagName)
+          git clone --quiet --depth 1 --branch "$app_tag" https://github.com/amosblomqvist/learnharness "$RUNNER_TEMP/learnharness"
+          zip=$(ls release/*.zip)
+          tag="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="v$(node -p 'require("./manifest.json").version')"
+          npx tsx scripts/check-release.ts "$RUNNER_TEMP/learnharness" "$zip" "$tag" | tee release/check.txt
+          { echo '### Catalog entry'; echo '```'; cat release/check.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="v$(node -p 'require("./manifest.json").version')"
+          [[ "$GITHUB_REF_NAME" == "$version" ]] || { echo "Tag $GITHUB_REF_NAME does not match manifest $version"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" release/*.zip --verify-tag --title "GitHub Sync $GITHUB_REF_NAME" --notes-from-tag
