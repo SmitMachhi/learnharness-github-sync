@@ -1,7 +1,7 @@
 /**
  * Package the built dist/ into release/learnharness-github-sync-v<version>.zip
  * using the official Community plugin layout: github-sync/dist/<files>.
- * Zero external dependencies — uses built-in OS zip tooling (PowerShell Compress-Archive
+ * Zero external dependencies — uses built-in OS zip tooling (bundled tar.exe
  * on Windows, zip on macOS/Linux) and prints the SHA-256 digest.
  */
 
@@ -26,11 +26,10 @@ fs.cpSync(distDir, stagePluginDist, { recursive: true });
 
 try {
 	if (process.platform === "win32") {
-		execFileSync("powershell", [
-			"-NoProfile",
-			"-Command",
-			`Compress-Archive -Path '${path.join(stageRoot, manifest.id)}' -DestinationPath '${zipPath}' -Force`,
-		], { stdio: "inherit" });
+		// Windows' bundled bsdtar writes "/" paths; Compress-Archive on PowerShell 5.1
+		// writes "\", which the LearnHarness installer rejects as an unsafe member name.
+		const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+		execFileSync(tar, ["-a", "-c", "-f", zipPath, manifest.id], { cwd: stageRoot, stdio: "inherit" });
 	} else {
 		execFileSync("zip", ["-r", "-q", zipPath, manifest.id], { cwd: stageRoot, stdio: "inherit" });
 	}
