@@ -1015,4 +1015,42 @@ describe("3-device chaos simulator", () => {
 			devB.cleanup();
 		}
 	});
+
+	it("refuses an encryption switch while files cannot be read, so they never vanish from GitHub", async () => {
+		const server = createFakeGitHubServer();
+		const dev = makeDevice("Dev", server);
+		const graph = "graph/nodes.jsonl";
+		const torn = '{"id":"n1"}\n{torn-trailing-line';
+		try {
+			await dev.ctrl.connectPat("tok");
+			await dev.ctrl.createAndLinkRepo("unreadable-switch");
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			dev.write(graph, '{"id":"n1"}\n');
+			await dev.ctrl.sync();
+
+			// A file this device cannot read right now must not vanish from every device.
+			dev.write(graph, torn);
+			await assert.rejects(
+				() => dev.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" }),
+				/Encryption was not changed: .*graph\/nodes\.jsonl/,
+			);
+			const plain = JSON.parse(server.headFiles("alice", "unreadable-switch").get("sync-manifest.json")!.toString("utf8"));
+			assert.equal(plain.encryption, undefined, "remote stays unencrypted after the refused switch");
+			assert.equal(server.headFiles("alice", "unreadable-switch").has(graph), true, "the file stays on GitHub");
+
+			// Once the file is readable again the switch works, and so does the way back.
+			dev.write(graph, '{"id":"n1"}\n');
+			await dev.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" });
+			dev.write(graph, torn);
+			await assert.rejects(
+				() => dev.ctrl.setEncryption({ enabled: false }),
+				/Encryption was not changed: .*graph\/nodes\.jsonl/,
+			);
+			const manifest = JSON.parse(server.headFiles("alice", "unreadable-switch").get("sync-manifest.json")!.toString("utf8"));
+			assert.equal(manifest.encryption?.enabled, true, "remote stays encrypted after the refused switch");
+			assert.equal(server.headFiles("alice", "unreadable-switch").has(graph), true, "the file stays on GitHub");
+		} finally {
+			dev.cleanup();
+		}
+	});
 });

@@ -728,6 +728,13 @@ export function createSyncController(deps: SyncControllerDeps) {
 				}
 
 				if (options.orphanReset) {
+					// The new history holds only files read here, so a skipped file would vanish on every device.
+					const unreadable = [...skippedPaths].sort();
+					if (unreadable.length > 0) {
+						const shown = unreadable.slice(0, 5).join(", ");
+						const more = unreadable.length > 5 ? ` and ${unreadable.length - 5} more` : "";
+						throw new Error(`Encryption was not changed: some files could not be read right now (${shown}${more}). Wait for running work to finish or repair them, then retry.`);
+					}
 					const encMeta = options.orphanReset.encryption;
 					const encKey = options.orphanReset.key;
 					const portableBase = new Map<string, Buffer>();
