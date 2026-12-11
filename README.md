@@ -36,7 +36,7 @@ Needs LearnHarness 0.7.0 or newer.
 
 Flashcard reviews and plugin setting changes sync about 20 seconds after you stop.
 
-Sync now while LearnHarness is busy shows "Sync waits for quiet" in the sidebar, then syncs by itself once the app is quiet.
+Sync now while LearnHarness is busy shows **Sync queued** in the sidebar, then syncs by itself once the app is idle.
 
 ### How it writes your data
 

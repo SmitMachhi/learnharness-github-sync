@@ -1149,7 +1149,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					const plannedPaths = [...plan.localWrites.keys(), ...plan.localDeletes];
 					deferredLocal = guardStockWrites && (deps.appActivity?.() !== activityAtStart || !stockAppIdle());
 					if (deferredLocal && !remoteCommitted) {
-						return { status: "busy", message: "LearnHarness got busy during sync. Nothing changed; sync runs again at the next quiet moment.", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
+						return { status: "busy", message: "LearnHarness got busy during sync. Nothing changed; sync runs again once it is idle.", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
 					}
 					// The hold keeps new app saves out, but one admitted just before it, or a
 					// plugin call, can still write after the scan above. Never overwrite it.
@@ -1213,7 +1213,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 				return {
 					status: "synced",
 					message: deferredLocal
-						? "Pushed changes to GitHub. LearnHarness got busy, so this device gets GitHub's changes at the next quiet moment."
+						? "Pushed changes to GitHub. LearnHarness got busy, so this device gets GitHub's changes once it is idle."
 						: doLocal && doRemote
 							? "Synced changes in both directions."
 							: doLocal

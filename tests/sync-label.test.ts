@@ -36,9 +36,9 @@ describe("syncActionName", () => {
 		assert.equal(syncActionName(null, null, LOADED_AT), "Set up sync");
 	});
 
-	it("reads Sync waits for quiet while the mark still matches the status", () => {
+	it("reads Sync queued while the mark still matches the status", () => {
 		const mark = nextWaitMark({ status: "busy" }, ready);
-		assert.equal(syncActionName(ready, mark, LOADED_AT), "Sync waits for quiet");
+		assert.equal(syncActionName(ready, mark, LOADED_AT), "Sync queued");
 	});
 
 	it("loses to Syncing, set up and attention labels, and wins over Sync updates", () => {
@@ -48,7 +48,7 @@ describe("syncActionName", () => {
 		assert.equal(syncActionName({ ...ready, repo: null }, mark, LOADED_AT), "Set up sync");
 		assert.equal(syncActionName({ ...ready, encryptionLocked: true }, mark, LOADED_AT), "Sync needs attention");
 		assert.equal(syncActionName({ ...ready, encryptionMismatch: true }, mark, LOADED_AT), "Sync needs attention");
-		assert.equal(syncActionName({ ...ready, remoteAhead: true }, mark, LOADED_AT), "Sync waits for quiet");
+		assert.equal(syncActionName({ ...ready, remoteAhead: true }, mark, LOADED_AT), "Sync queued");
 	});
 
 	it("goes back to the plain label once the next sync ended", () => {
@@ -82,7 +82,7 @@ describe("syncActionName", () => {
 			assert.equal(syncActionName({ ...stale, repo: null }, null, LOADED_AT), "Set up sync");
 			assert.equal(syncActionName({ ...stale, encryptionLocked: true }, null, LOADED_AT), "Sync needs attention");
 			assert.equal(syncActionName({ ...stale, encryptionMismatch: true }, null, LOADED_AT), "Sync needs attention");
-			assert.equal(syncActionName(stale, mark, LOADED_AT), "Sync waits for quiet");
+			assert.equal(syncActionName(stale, mark, LOADED_AT), "Sync queued");
 		});
 
 		it("comes back after the wait ended, because the change is still newer than this window", () => {

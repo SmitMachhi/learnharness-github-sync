@@ -3,7 +3,7 @@
  * retries at the next quiet moment by itself. The label says so until the next sync ends
  * that is not busy. After sync wrote files that this window has not loaded, the label asks
  * for one reload. Order, highest first: Syncing…, Set up sync, Sync needs attention,
- * Sync waits for quiet, Reload to see updates, Sync updates, Sync now.
+ * Sync queued, Reload to see updates, Sync updates, Sync now.
  */
 import type { PublicSyncStatus, SyncRunResult } from "./backend.ts";
 
@@ -47,7 +47,7 @@ export function syncActionName(status: LabelStatus | null, waiting: WaitMark | n
 	if (status?.busy) return "Syncing…";
 	if (!status?.connected || !status.repo) return "Set up sync";
 	if (status.encryptionLocked || status.encryptionMismatch) return "Sync needs attention";
-	if (waiting && waiting.lastSyncAt === status.lastSyncAt && waiting.lastError === status.lastError) return "Sync waits for quiet";
+	if (waiting && waiting.lastSyncAt === status.lastSyncAt && waiting.lastError === status.lastError) return "Sync queued";
 	if (needsReload(status, loadedAt)) return RELOAD_LABEL;
 	if (status.remoteAhead) return "Sync updates";
 	return "Sync now";
