@@ -34,7 +34,17 @@ Needs LearnHarness 0.7.0 or newer.
 - **Every minute:** asks GitHub "anything new?". GitHub answers from cache, so this costs no API quota.
 - **Any time:** click **Sync now** or press `Mod+Shift+Y`.
 
-It never writes while lesson or background job runs. It waits for the app to go quiet, writes each file to temporary copy, checks nothing changed in the meantime, then swaps the file in whole. If anything moves, it stops and tries again at the next quiet moment. After pull, click **Reload window** to see the changes.
+### How it writes your data
+
+Pulled changes go straight into your LearnHarness data folder. LearnHarness has no official way for plugins to pause the app, so GitHub Sync does its own check right before each write:
+
+1. No lesson running and no background job running.
+2. No app activity since this sync started.
+3. No file changed on disk since sync read it.
+
+The check and the file swap happen in one step, so app saves cannot land in between. If any check fails, GitHub Sync writes nothing and retries at the next quiet moment. Each push adds one commit to your repository, so GitHub history keeps earlier versions. Turning encryption on or off starts that history fresh.
+
+After pull, click **Reload window** to see the changes. If Flashcards changed, restart LearnHarness.
 
 ## Two computers, same lesson
 
