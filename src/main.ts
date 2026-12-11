@@ -56,7 +56,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 	// When this window loaded. Files that sync wrote before it are already on screen. The page
 	// start is never later than the moment the sidebar read its data, so no write slips through.
 	const loadedAt = performance.timeOrigin;
-	// Set when Sync now found LearnHarness busy: the backend retries by itself at the next quiet moment.
+	// Set when Sync now found LearnHarness busy: the backend retries by itself once the app is idle.
 	let waiting: WaitMark | null = null;
 	const listeners = new Set<() => void>();
 	const notify = () => {

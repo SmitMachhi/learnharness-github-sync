@@ -30,7 +30,7 @@ Needs LearnHarness 0.7.0 or newer.
 ## When it syncs
 
 - **On start:** pulls anything newer from GitHub.
-- **When you stop working:** after lesson ends and the app stays quiet for 15 seconds, it pushes your changes.
+- **When you stop working:** once the lesson ends and the app sits idle for 15 seconds, it pushes your changes.
 - **Every minute:** asks GitHub "anything new?". GitHub answers from cache, so this costs no API quota.
 - **Any time:** click **Sync now** or press `Mod+Shift+Y`.
 
@@ -46,7 +46,7 @@ Pulled changes go straight into your LearnHarness data folder. LearnHarness has 
 2. No app activity since this sync started.
 3. No file changed on disk since sync read it.
 
-The check and the file swap happen in one step, so app saves cannot land in between. If any check fails, GitHub Sync writes nothing and retries at the next quiet moment. Each push adds one commit to your repository, so GitHub history keeps earlier versions. Turning encryption on or off starts that history fresh.
+The check and the file swap happen in one step, so app saves cannot land in between. If any check fails, GitHub Sync writes nothing and retries once the app is idle. Each push adds one commit to your repository, so GitHub history keeps earlier versions. Turning encryption on or off starts that history fresh.
 
 After pull, the sidebar button changes to **Reload to see updates**. Click it to see new chats and graph. Flashcards and plugin settings from your other computer show after you restart LearnHarness, because those plugins read their files only at start. You can keep studying until then: sync merges your reviews with the other computer's cards, so nothing gets lost.
 

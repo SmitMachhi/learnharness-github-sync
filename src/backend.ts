@@ -1574,7 +1574,7 @@ export async function beforeQuit(ctx: PluginLifecycleContext): Promise<void> {
 	const controller = activeControllers.get(ctx.dataDirectory) ?? createSyncController({
 		learningDirectory: ctx.learningDirectory,
 		dataDirectory: ctx.dataDirectory,
-		dataFormats: ctx.dataFormats,
+		dataFormats: ctx.dataFormats ?? DEFAULT_DATA_FORMATS,
 		apiBase: process.env.LH_GITHUB_API_BASE,
 		oauthBase: process.env.LH_GITHUB_OAUTH_BASE,
 	});
