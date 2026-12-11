@@ -49,6 +49,9 @@ function createFakeGitHubServer() {
 	let commitSeq = 0;
 	let treeGets = 0;
 	let lastDeviceCodeBody: Record<string, unknown> | null = null;
+	let beforeRefSwap: (() => Promise<void> | void) | null = null;
+	let beforeRefPatch: (() => Promise<void> | void) | null = null;
+	let afterEmptyRefRead: (() => Promise<void> | void) | null = null;
 
 	function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
 		return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -111,6 +114,34 @@ function createFakeGitHubServer() {
 			return json(429, { message: "You have exceeded a secondary rate limit." }, { "Retry-After": "0" });
 		}
 
+		if (url.pathname === "/graphql" && method === "POST") {
+			// GraphQL updateRefs: moves a ref only if it still points at beforeOid. Like GitHub, a refused
+			// swap comes back as HTTP 200 with a generic error and no type.
+			if (beforeRefSwap) {
+				const hook = beforeRefSwap;
+				beforeRefSwap = null;
+				await hook();
+			}
+			const vars = (body?.variables ?? {}) as { repositoryId?: string; refUpdates?: Array<{ name: string; beforeOid: string; afterOid: string; force?: boolean }> };
+			const target = [...repos.entries()].find(([k]) => `repo:${k}` === vars.repositoryId)?.[1];
+			const generic = json(200, { errors: [{ message: "Something went wrong while executing your query." }] });
+			if (!target) return json(200, { data: null, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a node" }] });
+			for (const update of vars.refUpdates ?? []) {
+				const branch = update.name.replace(/^refs\/heads\//, "");
+				const current = target.refs.get(branch) ?? "0000000000000000000000000000000000000000";
+				if (current !== update.beforeOid || !target.commits.has(update.afterOid)) return generic;
+				if (!update.force && !target.commits.get(update.afterOid)!.parents.includes(current)) {
+					return json(200, { data: { updateRefs: null }, errors: [{ type: "UNPROCESSABLE", message: "rejecting non-fast forward update" }] });
+				}
+			}
+			for (const update of vars.refUpdates ?? []) {
+				const branch = update.name.replace(/^refs\/heads\//, "");
+				target.refs.set(branch, update.afterOid);
+				target.etags.set(branch, `"etag-${update.afterOid}"`);
+			}
+			return json(200, { data: { updateRefs: { clientMutationId: null } } });
+		}
+
 		if (url.pathname === "/user") return json(200, { login: "alice", name: "Alice" });
 		if (url.pathname === "/user/repos" && method === "POST") {
 			const name = String(body?.name ?? "learnharness-data");
@@ -126,7 +157,7 @@ function createFakeGitHubServer() {
 		if (!repo) return json(404, { message: "Not Found" });
 
 		if (rest === "" && method === "GET") {
-			return json(200, { name: repo.name, full_name: key, default_branch: repo.defaultBranch, private: repo.private, owner: { login: repo.owner } });
+			return json(200, { node_id: `repo:${key}`, name: repo.name, full_name: key, default_branch: repo.defaultBranch, private: repo.private, owner: { login: repo.owner } });
 		}
 
 		// Contents API bootstrap for empty repos
@@ -155,12 +186,25 @@ function createFakeGitHubServer() {
 		if (refMatch && method === "GET") {
 			const branch = decodeURIComponent(refMatch[1]!);
 			const head = repo.refs.get(branch);
-			if (!head) return json(409, { message: "Git Repository is empty." });
+			if (!head) {
+				const empty = json(409, { message: "Git Repository is empty." });
+				if (afterEmptyRefRead) {
+					const hook = afterEmptyRefRead;
+					afterEmptyRefRead = null;
+					await hook();
+				}
+				return empty;
+			}
 			const etag = repo.etags.get(branch)!;
 			if (headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
 			return json(200, { object: { sha: head } }, { ETag: etag });
 		}
 		if (refsMatch && method === "PATCH") {
+			if (beforeRefPatch) {
+				const hook = beforeRefPatch;
+				beforeRefPatch = null;
+				await hook();
+			}
 			const branch = decodeURIComponent(refsMatch[1]!);
 			const nextSha = String(body?.sha ?? "");
 			const force = body?.force === true;
@@ -247,6 +291,12 @@ function createFakeGitHubServer() {
 		injectCasConflicts(n: number) { failNextPatchCount = n; },
 		injectMidUploadCrashAfter(n: number | null) { blobUploads = 0; failMidBlobAfter = n; },
 		injectRateLimits(n: number) { rateLimitNextCount = n; },
+		/** Runs once, right before the next GraphQL ref swap is checked (after all uploads). */
+		beforeNextRefSwap(fn: () => Promise<void> | void) { beforeRefSwap = fn; },
+		/** Runs once, right before the next REST branch update (a normal push) is applied. */
+		beforeNextRefPatch(fn: () => Promise<void> | void) { beforeRefPatch = fn; },
+		/** Runs once, right after a read finds the branch still empty (before the caller sees the answer). */
+		afterNextEmptyRefRead(fn: () => Promise<void> | void) { afterEmptyRefRead = fn; },
 		get treeGets() { return treeGets; },
 		resetTreeGets() { treeGets = 0; },
 		get lastDeviceCodeBody() { return lastDeviceCodeBody; },
@@ -731,6 +781,71 @@ describe("3-device chaos simulator", () => {
 		} finally {
 			dev1.cleanup();
 			dev2.cleanup();
+		}
+	});
+
+	it("never overwrites a peer's push made during an encryption switch", async () => {
+		const server = createFakeGitHubServer();
+		const devA = makeDevice("DevA", server);
+		const devB = makeDevice("DevB", server);
+		try {
+			await devA.ctrl.connectPat("tok_a");
+			await devA.ctrl.createAndLinkRepo("race-enc");
+			devA.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			await devA.ctrl.sync();
+			await devB.ctrl.connectPat("tok_b");
+			await devB.ctrl.linkExistingRepo("alice/race-enc");
+			await devB.ctrl.sync();
+
+			// DevB pushes after DevA read the head but before DevA's branch move, whichever call moves it.
+			let pushed = false;
+			const peerPush = async () => {
+				if (pushed) return;
+				pushed = true;
+				devB.write("chats/peer.json", JSON.stringify({ id: "peer", title: "Peer", messages: [] }));
+				assert.equal((await devB.ctrl.sync()).status, "synced");
+			};
+			server.beforeNextRefSwap(peerPush);
+			server.beforeNextRefPatch(peerPush);
+			await assert.rejects(
+				() => devA.ctrl.setEncryption({ enabled: true, passphrase: "race-pass-2026" }),
+				/Another device pushed to GitHub while updating encryption/,
+			);
+			assert.ok(server.headFiles("alice", "race-enc").has("chats/peer.json"), "peer's push must survive on GitHub");
+
+			// Retry after the failed switch picks up the peer's chat and keeps it.
+			await devA.ctrl.setEncryption({ enabled: true, passphrase: "race-pass-2026" });
+			assert.ok(devA.read("chats/peer.json"));
+			assert.ok(server.headFiles("alice", "race-enc").has("chats/peer.json"));
+		} finally {
+			devA.cleanup();
+			devB.cleanup();
+		}
+	});
+
+	it("never overwrites a peer's first push when encryption is switched on for an empty repository", async () => {
+		const server = createFakeGitHubServer();
+		const devA = makeDevice("DevA", server);
+		const devB = makeDevice("DevB", server);
+		try {
+			await devA.ctrl.connectPat("tok_a");
+			await devA.ctrl.createAndLinkRepo("empty-race");
+			await devB.ctrl.connectPat("tok_b");
+			await devB.ctrl.linkExistingRepo("alice/empty-race");
+			devB.write("chats/peer.json", JSON.stringify({ id: "peer", title: "Peer", messages: [] }));
+
+			// The branch is still empty when DevA looks, and DevB fills it before DevA's switch starts.
+			server.afterNextEmptyRefRead(async () => {
+				assert.equal((await devB.ctrl.sync()).status, "synced");
+			});
+			await assert.rejects(
+				() => devA.ctrl.setEncryption({ enabled: true, passphrase: "race-pass-2026" }),
+				/Another device pushed to GitHub while updating encryption/,
+			);
+			assert.ok(server.headFiles("alice", "empty-race").has("chats/peer.json"), "peer's push must survive on GitHub");
+		} finally {
+			devA.cleanup();
+			devB.cleanup();
 		}
 	});
 });

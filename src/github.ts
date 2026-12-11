@@ -99,6 +99,8 @@ const USER_AGENT = "LearnHarness-GitHub-Sync/1.0";
 const DEFAULT_CONCURRENCY = 6;
 const MAX_RATE_LIMIT_RETRIES = 3;
 const MAX_AUTO_RETRY_WAIT_SEC = 10;
+const UPDATE_REFS_MUTATION =
+	"mutation($repositoryId: ID!, $refUpdates: [RefUpdate!]!) { updateRefs(input: { repositoryId: $repositoryId, refUpdates: $refUpdates }) { clientMutationId } }";
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 	if (ms <= 0) return Promise.resolve();
@@ -488,7 +490,8 @@ export function createGitHubClient(config: GitHubClientConfig) {
 	 * Atomic two-phase commit via GitHub Git Data API:
 	 * 1. If repo is empty (no parentSha), bootstrap branch via Contents API.
 	 * 2. Upload all changed blobs in parallel (concurrency 6).
-	 * 3. Create tree + commit, then atomic PATCH ref (force: false unless orphan).
+	 * 3. Create tree + commit, then move the branch only if it still points at parentSha:
+	 *    REST PATCH (force: false), or GraphQL updateRefs for an orphan history.
 	 */
 	async function commitChanges(params: {
 		owner: string;
@@ -590,15 +593,65 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		const commitData = (await commitRes.json()) as { sha: string };
 
 		// Phase 4: atomic compare-and-swap branch pointer update.
-		await apiFetch(
-			`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeBranchRef(branch)}`,
-			{
-				method: "PATCH",
-				body: { sha: commitData.sha, force: orphan },
-				signal,
-			},
-		);
+		if (orphan) {
+			// A new history is never a fast-forward, and REST force:true overwrites whatever is there.
+			// GraphQL updateRefs moves the branch only if it still points at parentSha.
+			await swapRefExactly({ owner, repo, branch, beforeOid: parentSha!, afterOid: commitData.sha, signal });
+		} else {
+			await apiFetch(
+				`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeBranchRef(branch)}`,
+				{
+					method: "PATCH",
+					body: { sha: commitData.sha, force: false },
+					signal,
+				},
+			);
+		}
 		return { commitSha: commitData.sha, treeSha: treeData.sha };
+	}
+
+	async function swapRefExactly(params: {
+		owner: string;
+		repo: string;
+		branch: string;
+		beforeOid: string;
+		afterOid: string;
+		signal?: AbortSignal;
+	}): Promise<void> {
+		const { owner, repo, branch, beforeOid, afterOid, signal } = params;
+		const repoRes = await apiFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, { signal });
+		const nodeId = ((await repoRes.json()) as { node_id?: unknown }).node_id;
+		if (typeof nodeId !== "string" || !nodeId) {
+			throw new GitHubApiError("unknown", "GitHub did not return the repository id.");
+		}
+		let failure = "no result";
+		try {
+			const res = await apiFetch("/graphql", {
+				method: "POST",
+				body: {
+					query: UPDATE_REFS_MUTATION,
+					variables: {
+						repositoryId: nodeId,
+						refUpdates: [{ name: `refs/heads/${branch}`, beforeOid, afterOid, force: true }],
+					},
+				},
+				signal,
+			});
+			const data = (await res.json()) as { data?: { updateRefs?: unknown }; errors?: Array<{ message?: unknown }> };
+			if (!data.errors?.length && data.data?.updateRefs) return;
+			failure = data.errors?.map((e) => String(e.message ?? "")).filter(Boolean).join("; ") || failure;
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			failure = error instanceof Error ? error.message : String(error);
+		}
+		// GitHub reports a refused swap only as a generic "Something went wrong" error,
+		// so read the branch to learn whether another device moved it.
+		const head = await checkRefHead(owner, repo, branch, undefined, signal);
+		if (head.status === "head" && head.commitSha === afterOid) return;
+		if (head.status !== "head" || head.commitSha !== beforeOid) {
+			throw new GitHubApiError("conflict-cas", "Another device pushed to GitHub at the same time.", 409);
+		}
+		throw new GitHubApiError("unknown", `GitHub refused the branch update: ${failure}`);
 	}
 
 	return {

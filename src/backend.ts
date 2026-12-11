@@ -618,7 +618,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 					}
 				} else if (head.status === "head" && head.commitSha) {
 					parentSha = head.commitSha;
-					if (options.orphanReset?.expectedHeadSha && head.commitSha !== options.orphanReset.expectedHeadSha) {
+					// A null expectedHeadSha means the branch was empty, so any head now is a peer's push.
+					if (options.orphanReset && head.commitSha !== options.orphanReset.expectedHeadSha) {
 						throw new Error("Another device pushed to GitHub while updating encryption. Sync again and retry.");
 					}
 					const tree = await gh.fetchTree(repo.owner, repo.repo, head.commitSha, signal);
@@ -701,25 +702,28 @@ export function createSyncController(deps: SyncControllerDeps) {
 						device: state.deviceName,
 					};
 					uploads.set(SYNC_MANIFEST_PATH, Buffer.from(`${JSON.stringify(manifestObj, null, "\t")}\n`));
-					// Re-verify HEAD right before force-updating branch ref so concurrent pushes are never overwritten.
-					if (options.orphanReset.expectedHeadSha) {
-						const preForceHead = await gh.checkRefHead(repo.owner, repo.repo, repo.branch, undefined, signal);
-						if (preForceHead.status === "head" && preForceHead.commitSha !== options.orphanReset.expectedHeadSha) {
+					// commitChanges swaps the branch only if it still points at parentSha, so a peer's push
+					// during the upload makes it fail instead of being overwritten.
+					let committed: { commitSha: string; treeSha: string };
+					try {
+						committed = await gh.commitChanges({
+							owner: repo.owner,
+							repo: repo.repo,
+							branch: repo.branch,
+							parentSha,
+							baseTreeSha,
+							uploads,
+							deletions: new Set(),
+							message: encMeta ? `Enable encryption (${state.deviceName})` : `Disable encryption (${state.deviceName})`,
+							orphan: true,
+							signal,
+						});
+					} catch (error) {
+						if (error instanceof GitHubApiError && error.kind === "conflict-cas") {
 							throw new Error("Another device pushed to GitHub while updating encryption. Sync again and retry.");
 						}
+						throw error;
 					}
-					const committed = await gh.commitChanges({
-						owner: repo.owner,
-						repo: repo.repo,
-						branch: repo.branch,
-						parentSha,
-						baseTreeSha,
-						uploads,
-						deletions: new Set(),
-						message: encMeta ? `Enable encryption (${state.deviceName})` : `Disable encryption (${state.deviceName})`,
-						orphan: true,
-						signal,
-					});
 					remoteCommitted = true;
 					const freshTree = await gh.fetchTree(repo.owner, repo.repo, committed.commitSha, signal);
 					const freshShas = new Map([...freshTree.entries.entries()].map(([p, e]) => [p, e.sha]));
