@@ -265,10 +265,21 @@ export function assertCompatibleManifest(manifest: SyncManifest, localFormats: F
 	}
 }
 
+/** A finished job whose result has not yet reached its chat. */
+export function isJobAwaitingDelivery(raw: string): boolean {
+	try {
+		const parsed = JSON.parse(raw) as { status?: unknown; delivery?: { status?: unknown } };
+		return parsed.status !== "running" && parsed.delivery?.status === "pending";
+	} catch {
+		return false;
+	}
+}
+
 export function isSettledJobContent(raw: string): boolean {
 	try {
-		const parsed = JSON.parse(raw) as { status?: unknown };
-		return parsed.status !== "running";
+		const parsed = JSON.parse(raw) as { status?: unknown; delivery?: { status?: unknown } };
+		// A result still waiting for its chat would be delivered again on every device that pulls it.
+		return parsed.status !== "running" && parsed.delivery?.status !== "pending";
 	} catch {
 		return false;
 	}

@@ -1242,4 +1242,35 @@ describe("3-device chaos simulator", () => {
 			dev.cleanup();
 		}
 	});
+
+	it("never pushes a job result still waiting for delivery, and still lets encryption switch on", async () => {
+		const server = createFakeGitHubServer();
+		const dev = makeDevice("Dev", server);
+		const jobFile = "jobs/j1.json";
+		const job = (delivery: "pending" | "delivered") => JSON.stringify({
+			id: "j1", kind: "research", chatId: "c1", toolCallId: "t1", status: "done", activity: "",
+			createdAt: "2026-11-25T15:00:00Z", updatedAt: "2026-11-25T15:00:00Z",
+			delivery: { kind: "result", status: delivery },
+		});
+		try {
+			await dev.ctrl.connectPat("tok");
+			await dev.ctrl.createAndLinkRepo("job-wait");
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			dev.write(jobFile, job("pending"));
+			const first = await dev.ctrl.sync();
+			assert.equal(first.status, "synced");
+			assert.equal(server.headFiles("alice", "job-wait").has(jobFile), false, "pending delivery stays on this device");
+			// A waiting result does not block switching encryption on.
+			await dev.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" });
+			assert.equal(dev.ctrl.getStatus().encryptionEnabled, true);
+			assert.equal(server.headFiles("alice", "job-wait").has(jobFile), false);
+			assert.equal(dev.read(jobFile), job("pending"), "the waiting result is untouched");
+
+			dev.write(jobFile, job("delivered"));
+			await dev.ctrl.sync();
+			assert.equal(server.headFiles("alice", "job-wait").has(jobFile), true, "pushed once delivered");
+		} finally {
+			dev.cleanup();
+		}
+	});
 });

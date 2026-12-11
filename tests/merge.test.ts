@@ -10,6 +10,8 @@ import {
 	extractPortableSettings,
 	isAllowedSyncPath,
 	isForeignRepo,
+	isJobAwaitingDelivery,
+	isSettledJobContent,
 	mergeChatRecords,
 	mergeFlashcardsJson,
 	mergeGraphLedger,
@@ -444,5 +446,23 @@ describe("github-sync merge & policy", () => {
 		assert.deepEqual(outA.settings.modelOverride, { provider: "anthropic", id: "claude-haiku" });
 		assert.equal(outB.settings.modelOverride, null);
 		assert.deepEqual((outB.reviews as Array<{ id: string }>).map((r) => r.id), ["rA", "rB"]);
+	});
+
+	it("holds back running jobs and finished jobs whose result has not reached its chat", () => {
+		const job = (fields: Record<string, unknown>) => JSON.stringify({ id: "j1", kind: "research", chatId: "c1", ...fields });
+		// Settled: nothing left to deliver, or nothing to say about delivery (older job files).
+		assert.equal(isSettledJobContent(job({ status: "done", delivery: { kind: "result", status: "delivered" } })), true);
+		assert.equal(isSettledJobContent(job({ status: "done" })), true);
+		assert.equal(isSettledJobContent(job({ status: "error", delivery: { kind: "result", status: "dismissed" } })), true);
+		// Held back: still running, or finished with its result waiting for the chat.
+		assert.equal(isSettledJobContent(job({ status: "running" })), false);
+		assert.equal(isSettledJobContent(job({ status: "done", delivery: { kind: "result", status: "pending" } })), false);
+		assert.equal(isSettledJobContent("{ not json"), false);
+		// Only the waiting result counts as awaiting delivery; a running job is not "finished".
+		assert.equal(isJobAwaitingDelivery(job({ status: "done", delivery: { kind: "result", status: "pending" } })), true);
+		assert.equal(isJobAwaitingDelivery(job({ status: "running", delivery: { kind: "result", status: "pending" } })), false);
+		assert.equal(isJobAwaitingDelivery(job({ status: "done", delivery: { kind: "result", status: "delivered" } })), false);
+		assert.equal(isJobAwaitingDelivery(job({ status: "done" })), false);
+		assert.equal(isJobAwaitingDelivery("{ not json"), false);
 	});
 });

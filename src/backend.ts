@@ -62,6 +62,7 @@ import {
 	isAllowedSyncPath,
 	isChatPath,
 	isForeignRepo,
+	isJobAwaitingDelivery,
 	isJobPath,
 	isPluginDataPath,
 	isSettledJobContent,
@@ -254,10 +255,12 @@ function extractChatFreshness(raw: Buffer): SessionFreshness | null {
 }
 
 /** Collect all allowlisted files from learningDirectory, skipping symlinks, running jobs, and damaged files safely. */
-function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; warnings: string[]; skippedPaths: Set<string> } {
+function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; warnings: string[]; skippedPaths: Set<string>; waitingJobPaths: Set<string> } {
 	const files = new Map<string, Buffer>();
 	const warnings: string[] = [];
 	const skippedPaths = new Set<string>();
+	/** Job results still waiting for their chat: held back on purpose, not unreadable. */
+	const waitingJobPaths = new Set<string>();
 
 	function walk(absDir: string, relPrefix: string) {
 		let entries: fs.Dirent[];
@@ -292,6 +295,7 @@ function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; w
 			}
 			if (isJobPath(rel) && !isSettledJobContent(buf.toString("utf8"))) {
 				skippedPaths.add(rel);
+				if (isJobAwaitingDelivery(buf.toString("utf8"))) waitingJobPaths.add(rel);
 				continue;
 			}
 			files.set(rel, buf);
@@ -303,7 +307,7 @@ function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; w
 	if (collisions.length > 0) {
 		throw new Error(`Case-colliding filenames cannot be synced safely: ${collisions.join(", ")}`);
 	}
-	return { files, warnings, skippedPaths };
+	return { files, warnings, skippedPaths, waitingJobPaths };
 }
 
 function toPortableUpload(rel: string, buf: Buffer): Buffer {
@@ -742,7 +746,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					}
 				}
 
-				const { files: localFiles, warnings: scanWarnings, skippedPaths } = readLocalSnapshot(deps.learningDirectory);
+				const { files: localFiles, warnings: scanWarnings, skippedPaths, waitingJobPaths } = readLocalSnapshot(deps.learningDirectory);
 				const secretWarnings = scanPortableSecretWarnings(localFiles);
 
 				if (loadedBase.meta.commitSha === null && localFiles.size > 0 && remoteFiles.size > 0 && !options.orphanReset) {
@@ -751,7 +755,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 				if (options.orphanReset) {
 					// The new history holds only files read here, so a skipped file would vanish on every device.
-					const unreadable = [...skippedPaths].sort();
+					// A job result waiting for its chat is never on GitHub, so it syncs once delivered instead.
+					const unreadable = [...skippedPaths].filter((rel) => !waitingJobPaths.has(rel)).sort();
 					if (unreadable.length > 0) {
 						const shown = unreadable.slice(0, 5).join(", ");
 						const more = unreadable.length > 5 ? ` and ${unreadable.length - 5} more` : "";
