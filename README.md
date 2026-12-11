@@ -34,7 +34,9 @@ Needs LearnHarness 0.7.0 or newer.
 - **Every minute:** asks GitHub "anything new?". GitHub answers from cache, so this costs no API quota.
 - **Any time:** click **Sync now** or press `Mod+Shift+Y`.
 
-Flashcard reviews on their own don't start one. They go up with the next sync.
+Flashcard reviews and plugin setting changes sync about 20 seconds after you stop.
+
+Sync now while LearnHarness is busy shows "Sync waits for quiet" in the sidebar, then syncs by itself once the app is quiet.
 
 ### How it writes your data
 

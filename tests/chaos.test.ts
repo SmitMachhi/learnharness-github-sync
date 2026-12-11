@@ -20,9 +20,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { createLoadedCopies, createSyncController, type LoadedCopies } from "../src/backend.ts";
+import { createFileChangeWatch, createLoadedCopies, createSyncController, type LoadedCopies } from "../src/backend.ts";
 import { createGitHubClient, type FetchLike } from "../src/github.ts";
-import { createEncryptionMeta } from "../src/merge.ts";
+import { createEncryptionMeta, LOAD_ONCE_PATHS } from "../src/merge.ts";
 
 interface FakeRepo {
 	owner: string;
@@ -319,6 +319,8 @@ function makeDevice(
 		wrapFetch?: (inner: FetchLike) => FetchLike;
 		/** Run like stock LearnHarness: no write hold, only the idle check and the app event count. */
 		noHost?: { idle: () => boolean; activity: () => number };
+		/** Hears which files sync wrote into the learning folder. */
+		onLocalFilesWritten?: (paths: readonly string[]) => void;
 	} = {},
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), `lh-chaos-${name}-`));
@@ -334,6 +336,7 @@ function makeDevice(
 		dataDirectory: pluginDataDir,
 		dataFormats: opts.formats ?? { chat: 2, graph: 1, settings: 1 },
 		deviceName: name,
+		...(opts.onLocalFilesWritten ? { onLocalFilesWritten: opts.onLocalFilesWritten } : {}),
 		fetchImpl: opts.wrapFetch ? opts.wrapFetch(server.fetchImpl) : server.fetchImpl,
 		now: opts.clockIso ? () => new Date(opts.clockIso!) : () => new Date("2026-11-25T15:30:00Z"),
 		...(opts.noHost
@@ -1290,10 +1293,11 @@ describe("3-device chaos simulator", () => {
 
 	describe("without app hooks (stock LearnHarness)", () => {
 		/** One device with no write hold whose app events and blob reads the test controls. */
-		function stockDevice(name: string, server: ReturnType<typeof createFakeGitHubServer>) {
+		function stockDevice(name: string, server: ReturnType<typeof createFakeGitHubServer>, extra: { onLocalFilesWritten?: (paths: readonly string[]) => void } = {}) {
 			const app = { busy: false, events: 0, onBlobRead: null as null | (() => void) };
 			const dev = makeDevice(name, server, {
 				noHost: { idle: () => !app.busy, activity: () => app.events },
+				...extra,
 				wrapFetch: (inner) => async (input, init) => {
 					const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 					if (url.includes("/git/blobs/") && (init?.method ?? "GET") === "GET" && app.onBlobRead) {
@@ -1407,6 +1411,42 @@ describe("3-device chaos simulator", () => {
 
 				assert.equal((await devB.ctrl.sync()).status, "synced");
 				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "Renamed on A");
+			} finally {
+				devA.cleanup();
+				devB.cleanup();
+			}
+		});
+
+		it("tells the file watch which plugin files it wrote, so its own writes never start another sync", async () => {
+			const cards = "core-plugin-data/flashcards/flashcards.json";
+			const server = createFakeGitHubServer();
+			const devA = makeDevice("DevA", server);
+			const written: string[][] = [];
+			let watch: ReturnType<typeof createFileChangeWatch> | null = null;
+			const devB = stockDevice("DevB", server, { onLocalFilesWritten: (paths) => { written.push([...paths]); watch?.reset(paths); } });
+			watch = createFileChangeWatch(LOAD_ONCE_PATHS, (rel) => {
+				try {
+					const stat = fs.statSync(path.join(devB.learningDir, ...rel.split("/")));
+					return { mtimeMs: stat.mtimeMs, size: stat.size };
+				} catch {
+					return null;
+				}
+			});
+			try {
+				await devA.ctrl.connectPat("tok_a");
+				await devA.ctrl.createAndLinkRepo("watch-own-writes");
+				devA.write(cards, JSON.stringify({ version: 1, revision: 1, settings: {}, decks: [], propositions: {}, reviews: [], batches: [] }));
+				await devA.ctrl.sync();
+				await devB.ctrl.connectPat("tok_b");
+				await devB.ctrl.linkExistingRepo("alice/watch-own-writes");
+
+				assert.equal((await devB.ctrl.sync()).status, "synced");
+				assert.ok(devB.read(cards), "the pull wrote the flashcards file");
+				assert.ok(written.some((paths) => paths.includes(cards)), "sync names the file it wrote");
+				assert.equal(watch.changed(), false, "the pull's own write is not news");
+
+				devB.write(cards, JSON.stringify({ version: 1, revision: 2, settings: {}, decks: [], propositions: {}, reviews: [{ id: "r1" }], batches: [] }));
+				assert.equal(watch.changed(), true, "reviews saved by Flashcards still are news");
 			} finally {
 				devA.cleanup();
 				devB.cleanup();

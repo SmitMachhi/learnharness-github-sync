@@ -16,6 +16,7 @@ import type {
 	PluginSubmissionContext,
 } from "learnharness-plugin-api";
 import type { PublicSyncStatus, SyncRunResult } from "./backend.ts";
+import { nextWaitMark, syncActionName, type WaitMark } from "./sync-label.ts";
 
 const SYNC_ICON =
 	'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
@@ -53,6 +54,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 	let status: PublicSyncStatus | null = null;
 	let bootCheckAwaited = false;
 	let pendingReload: { touchesPluginData: boolean } | null = null;
+	// Set when Sync now found LearnHarness busy: the backend retries by itself at the next quiet moment.
+	let waiting: WaitMark | null = null;
 	const listeners = new Set<() => void>();
 	const notify = () => {
 		ctx.refreshActions();
@@ -60,7 +63,11 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 	};
 
 	function noteSyncResult(res?: SyncRunResult) {
-		if (!res || !res.changedLocal || status?.hostHooksAvailable) return;
+		if (!res) return;
+		const hadMark = waiting !== null;
+		waiting = nextWaitMark(res, status);
+		if (hadMark || waiting) notify();
+		if (!res.changedLocal || status?.hostHooksAvailable) return;
 		pendingReload = {
 			touchesPluginData: Boolean(pendingReload?.touchesPluginData || res.touchesPluginData),
 		};
@@ -260,11 +267,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 		icon: SYNC_ICON,
 		shortcut: { scope: "app", defaultBinding: "mod+shift+y" },
 		get name() {
-			if (status?.busy) return "Syncing…";
-			if (!status?.connected || !status?.repo) return "Set up sync";
-			if (status?.encryptionLocked || status?.encryptionMismatch) return "Sync needs attention";
-			if (status?.remoteAhead) return "Sync updates";
-			return "Sync now";
+			return syncActionName(status, waiting);
 		},
 		disabled: () => Boolean(status?.busy),
 		async run() {

@@ -168,6 +168,45 @@ export function createQuietScheduler(delayMs: number, attempt: () => Promise<"do
 	};
 }
 
+export interface FileStat {
+	readonly mtimeMs: number;
+	readonly size: number;
+}
+
+/** Finds files that changed on disk without any event. Other plugins (Flashcards, plugin settings)
+ *  save their own files and tell nobody. The state when the watch starts is the baseline.
+ *  `changed()` answers true once for each change. `reset(paths)` takes the current state of those
+ *  files (all files without paths) as the baseline, for changes that sync made itself.
+ *  Unreadable files count as missing. */
+export function createFileChangeWatch(paths: readonly string[], stat: (file: string) => FileStat | null) {
+	const signatureOf = (file: string): string => {
+		try {
+			const found = stat(file);
+			return found ? `${found.mtimeMs}:${found.size}` : "missing";
+		} catch {
+			return "missing";
+		}
+	};
+	const seen = new Map<string, string>(paths.map((file) => [file, signatureOf(file)]));
+	return {
+		changed(): boolean {
+			let any = false;
+			for (const file of paths) {
+				const now = signatureOf(file);
+				if (now === seen.get(file)) continue;
+				seen.set(file, now);
+				any = true;
+			}
+			return any;
+		},
+		reset(only?: readonly string[]): void {
+			for (const file of only ?? paths) {
+				if (seen.has(file)) seen.set(file, signatureOf(file));
+			}
+		},
+	};
+}
+
 export interface SyncControllerDeps {
 	readonly learningDirectory: string;
 	readonly dataDirectory: string;
@@ -186,6 +225,9 @@ export interface SyncControllerDeps {
 	readonly makeChatId?: () => string;
 	/** What plugins that read their file once at start hold in memory in this app process. */
 	readonly loadedCopies?: LoadedCopies;
+	/** Files that sync wrote or deleted in the learning folder, called as the sync ends. Lets the
+	 *  file watch count those changes as its own, so they never start another sync. */
+	readonly onLocalFilesWritten?: (paths: readonly string[]) => void;
 }
 
 /**
@@ -1207,6 +1249,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			// Notify live UI & core plugins (e.g. Flashcards live reload) BEFORE releasing hold.
 			if (changedLocalPaths.length > 0) {
 				deps.host?.notifyDataChanged?.(changedLocalPaths);
+				deps.onLocalFilesWritten?.(changedLocalPaths);
 			}
 			hold?.release();
 			deps.onStateChange?.(buildStatus());
@@ -1537,10 +1580,24 @@ const APP_DATA_EVENTS: ReadonlySet<string> = new Set([
 ]);
 /** Without host hooks, push after the app has sent no data event for this long. */
 const QUIET_SYNC_MS = 15_000;
+/** Without host hooks, check this often whether other plugins saved their files (no app event says so). */
+const FILE_WATCH_MS = 5_000;
 
 export function activate(ctx: PluginBackendContext): () => void {
 	const hostControl = (ctx as PluginBackendContext & { host?: PluginHostControl }).host;
 	let appEvents = 0;
+	// Flashcards and plugin settings are saved by other plugins, which announce nothing. Without host
+	// hooks, the stats of their files tell sync when to run. Taken now, so files already there do not count.
+	const fileWatch = hostControl ? null : createFileChangeWatch(LOAD_ONCE_PATHS, (rel) => {
+		try {
+			const stat = fs.statSync(path.join(ctx.learning.directory, ...rel.split("/")));
+			return { mtimeMs: stat.mtimeMs, size: stat.size };
+		} catch {
+			return null;
+		}
+	});
+	// Set when Sync now found the app busy: the retry at the next quiet moment runs even with Automatic sync off.
+	let syncRequested = false;
 	const controller = createSyncController({
 		learningDirectory: ctx.learning.directory,
 		dataDirectory: ctx.dataDirectory,
@@ -1550,6 +1607,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		oauthBase: process.env.LH_GITHUB_OAUTH_BASE,
 		isIdleFallback: () => !ctx.learning.listSessions().some((s) => s.busy || s.compacting),
 		appActivity: () => appEvents,
+		onLocalFilesWritten: (paths) => fileWatch?.reset(paths),
 		onStateChange: (status) => {
 			if (!ctx.signal.aborted) ctx.events.emit("state", status);
 		},
@@ -1585,7 +1643,15 @@ export function activate(ctx: PluginBackendContext): () => void {
 		return controller.getStatus();
 	});
 	ctx.handle("cancel-sync", () => controller.cancelSync());
-	ctx.handle("sync", () => controller.sync({ signal: ctx.signal }));
+	ctx.handle("sync", async () => {
+		const res = await controller.sync({ signal: ctx.signal });
+		// Stock app: the click found the app busy. Hand it to the quiet scheduler, so it is not lost.
+		if (!hostControl && !ctx.signal.aborted && (res.status === "busy" || res.deferred)) {
+			syncRequested = true;
+			quietSync.poke();
+		}
+		return res;
+	});
 	ctx.handle("device-start", (input) => {
 		const r = record(input);
 		return controller.startDeviceLogin(typeof r.clientId === "string" ? r.clientId : undefined, ctx.signal);
@@ -1667,10 +1733,20 @@ export function activate(ctx: PluginBackendContext): () => void {
 	// Busy, or pushed but GitHub's changes still waiting here: try again after the next quiet stretch.
 	const quietSync = createQuietScheduler(QUIET_SYNC_MS, async () => {
 		const st = controller.getStatus();
-		if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch) return "done";
+		const requested = syncRequested;
+		if (ctx.signal.aborted || !st.connected || !st.repo || (!st.autoSync && !requested) || st.encryptionLocked || st.encryptionMismatch) {
+			syncRequested = false;
+			return "done";
+		}
 		if (st.busy) return "retry";
-		const res = await controller.sync({ signal: ctx.signal });
-		return res.status === "busy" || res.deferred ? "retry" : "done";
+		let again = false;
+		try {
+			const res = await controller.sync({ signal: ctx.signal });
+			again = res.status === "busy" || res.deferred === true;
+			return again ? "retry" : "done";
+		} finally {
+			if (!again) syncRequested = false;
+		}
 	});
 	const offAppEvents = ctx.events.on((event) => {
 		if (!APP_DATA_EVENTS.has(event.type)) return;
@@ -1691,8 +1767,18 @@ export function activate(ctx: PluginBackendContext): () => void {
 	}, DEFAULT_POLL_SEC * 1_000);
 	if (typeof pollTimer === "object" && "unref" in pollTimer) pollTimer.unref();
 
+	// Stock app: reviews and plugin settings saves announce nothing. When their files changed, push at the
+	// next quiet moment. Sync reports its own writes (onLocalFilesWritten), so those never start another sync.
+	const watchTimer = fileWatch
+		? setInterval(() => {
+			if (!ctx.signal.aborted && fileWatch.changed()) quietSync.poke();
+		}, FILE_WATCH_MS)
+		: undefined;
+	if (typeof watchTimer === "object" && "unref" in watchTimer) watchTimer.unref();
+
 	return () => {
 		clearInterval(pollTimer);
+		clearInterval(watchTimer);
 		quietSync.dispose();
 		offAppEvents();
 		offIdle?.();
