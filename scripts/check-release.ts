@@ -19,7 +19,10 @@ if (!appDir || !zipPath) {
 }
 
 const appModule = (relative: string) => import(pathToFileURL(path.resolve(appDir, relative)).href);
-const { verifyCommunityPluginPackage } = await appModule("src/server/community-plugin-package.ts");
+type Verify = (zip: Buffer, options: { expectedId: string; expectedVersion: string; expectedApiVersion: number; expectedMinAppVersion: string; appVersion: string }) => { sha256: string; files: Map<string, Buffer> };
+const verifyCommunityPluginPackage: Verify = fs.existsSync(path.join(appDir, "src/server/community-plugin-package.ts"))
+	? (await appModule("src/server/community-plugin-package.ts")).verifyCommunityPluginPackage
+	: await installCheckOf080();
 const {
 	parseCommunityFeed,
 	communityReadmeImagePath,
@@ -78,3 +81,20 @@ console.log(`OK ${path.basename(zipPath)}: installs on LearnHarness ${appVersion
 console.log(`files: ${[...checked.files.keys()].sort().join(", ")}`);
 console.log(`sha256: ${checked.sha256}`);
 console.log(JSON.stringify(entry, null, "\t"));
+
+/** LearnHarness 0.8.0 has no exported package check: Browse → Install runs
+ * these steps inside createCommunityPluginCatalog's build() instead. */
+async function installCheckOf080(): Promise<Verify> {
+	const { readCommunityPluginZip } = await appModule("src/server/community-plugin-zip.ts");
+	const { parsePluginManifest } = await appModule("src/core/plugins.ts");
+	const { createHash } = await import("node:crypto");
+	return (zip, options) => {
+		const files: Map<string, Buffer> = readCommunityPluginZip(zip, options.expectedId);
+		const raw = files.get("manifest.json");
+		if (!raw || raw.length > 32 * 1024) throw new Error("Missing or oversized manifest");
+		const manifest = parsePluginManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)), options.expectedId, options.appVersion);
+		if (manifest.version !== options.expectedVersion || manifest.apiVersion !== options.expectedApiVersion || manifest.minAppVersion !== options.expectedMinAppVersion) throw new Error("Manifest does not match the catalog release");
+		for (const entry of [manifest.main, manifest.backend, manifest.styles]) if (entry && !files.get(entry)?.length) throw new Error(`Missing or empty build file: ${entry}`);
+		return { sha256: createHash("sha256").update(zip).digest("hex"), files };
+	};
+}
