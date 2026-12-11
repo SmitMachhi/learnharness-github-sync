@@ -1201,4 +1201,45 @@ describe("3-device chaos simulator", () => {
 			dev.cleanup();
 		}
 	});
+
+	it("keeps notes the learner cleared while a sync was running", async () => {
+		const server = createFakeGitHubServer();
+		let beforeRead: (() => void) | null = null;
+		const dev = makeDevice("Dev", server, {
+			wrapFetch: (inner) => async (url, init) => {
+				if (beforeRead && /\/git\/ref\/heads\//.test(String(url))) {
+					const hook = beforeRead;
+					beforeRead = null;
+					hook();
+				}
+				return inner(url, init);
+			},
+		});
+		try {
+			await dev.ctrl.connectPat("tok");
+			await dev.ctrl.createAndLinkRepo("clear-notes");
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			dev.write("settings.json", "{ not json");
+
+			// A sync that pushes: the learner clears the notes while it is mid-push.
+			server.beforeNextRefPatch(() => { dev.ctrl.clearNotes(); });
+			const pushed = await dev.ctrl.sync();
+			assert.equal(pushed.status, "synced");
+			assert.ok(pushed.warnings.some((w) => /damaged/.test(w)), "this run found a warning");
+			assert.deepEqual(dev.ctrl.getStatus().lastWarnings, [], "the learner's clear is kept");
+
+			// A sync with nothing to do: the learner clears the notes as it starts.
+			beforeRead = () => { dev.ctrl.clearNotes(); };
+			const idle = await dev.ctrl.sync();
+			assert.equal(idle.status, "up-to-date");
+			assert.ok(idle.warnings.some((w) => /damaged/.test(w)), "this run found the warning again");
+			assert.deepEqual(dev.ctrl.getStatus().lastWarnings, [], "the learner's clear is kept");
+
+			// The next sync reports its notes as usual.
+			await dev.ctrl.sync();
+			assert.equal(dev.ctrl.getStatus().lastWarnings.some((w) => /damaged/.test(w)), true);
+		} finally {
+			dev.cleanup();
+		}
+	});
 });

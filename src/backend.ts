@@ -346,6 +346,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 	let running = false;
 	const controllerId = Symbol("github-sync-controller");
+	// Bumped by clearNotes, so a sync that was running when the notes were cleared keeps them cleared.
+	let notesClearedGeneration = 0;
 	let activeCancelController: AbortController | null = null;
 	let pendingDevice: (DeviceCodeStart & { clientId: string }) | null = null;
 	let pollInFlight: Promise<
@@ -607,6 +609,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		syncOwners.set(deps.dataDirectory, controllerId);
 		const localCancel = new AbortController();
 		activeCancelController = localCancel;
+		const notesGeneration = notesClearedGeneration;
 		deps.onStateChange?.(buildStatus());
 		const signals = [localCancel.signal, ...(hold ? [hold.signal] : []), ...(options.signal ? [options.signal] : [])];
 		const signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
@@ -812,8 +815,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 						remoteAhead: false,
 						lastSyncAt: now().toISOString(),
 						lastError: null,
-						lastWarnings: [...scanWarnings, ...secretWarnings],
-						lastResolutions: [],
+						...(notesGeneration === notesClearedGeneration ? { lastWarnings: [...scanWarnings, ...secretWarnings], lastResolutions: [] } : {}),
 					});
 					return {
 						status: "synced",
@@ -869,7 +871,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 						remoteAhead: false,
 						lastSyncAt: now().toISOString(),
 						lastError: null,
-						lastWarnings: allWarnings,
+						...(notesGeneration === notesClearedGeneration ? { lastWarnings: allWarnings } : {}),
 					});
 					return {
 						status: "up-to-date",
@@ -1033,8 +1035,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					remoteAhead: false,
 					lastSyncAt: now().toISOString(),
 					lastError: null,
-					lastWarnings: allWarnings,
-					lastResolutions: plan.resolutions,
+					...(notesGeneration === notesClearedGeneration ? { lastWarnings: allWarnings, lastResolutions: plan.resolutions } : {}),
 					sessionFreshness: freshness,
 				});
 
@@ -1355,6 +1356,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		},
 
 		clearNotes() {
+			notesClearedGeneration++;
 			return writeState({ lastResolutions: [], lastWarnings: [], lastError: null });
 		},
 
