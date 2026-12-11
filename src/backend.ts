@@ -261,6 +261,9 @@ export interface PublicSyncStatus extends SyncState {
 	readonly hostHooksAvailable: boolean;
 	/** Sync changed files that a running plugin only reads at start: restart to see them. */
 	readonly restartToSeePluginData: boolean;
+	/** ISO time when sync last wrote or deleted files in the learning folder. Null until that
+	 *  happens since this backend started. Windows loaded before it may still show the old files. */
+	readonly lastLocalChangeAt: string | null;
 	readonly pendingDeviceFlow: Pick<DeviceCodeStart, "userCode" | "verificationUri" | "interval"> | null;
 }
 
@@ -451,6 +454,10 @@ export function createSyncController(deps: SyncControllerDeps) {
 	const copies = deps.host ? null : (deps.loadedCopies ?? processLoadedCopies(deps.learningDirectory));
 
 	let running = false;
+	// Kept in memory only, so it resets when this backend restarts. After the app restarts, the
+	// new window loads later than any earlier write, so nothing is lost. If only this plugin
+	// restarts while the window stays open, the label drops early. Storing the time would fix that.
+	let lastLocalChangeAt: string | null = null;
 	const controllerId = Symbol("github-sync-controller");
 	// Bumped by clearNotes, so a sync that was running when the notes were cleared keeps them cleared.
 	let notesClearedGeneration = 0;
@@ -535,6 +542,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			busy: running,
 			hostHooksAvailable: Boolean(deps.host),
 			restartToSeePluginData: Boolean(copies && copies.written.size > 0),
+			lastLocalChangeAt,
 			pendingDeviceFlow: pendingDevice
 				? { userCode: pendingDevice.userCode, verificationUri: pendingDevice.verificationUri, interval: pendingDevice.interval }
 				: null,
@@ -1248,6 +1256,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 			if (activeCancelController === localCancel) activeCancelController = null;
 			// Notify live UI & core plugins (e.g. Flashcards live reload) BEFORE releasing hold.
 			if (changedLocalPaths.length > 0) {
+				// Also for syncs that failed after writing some files. The state notice below carries it.
+				lastLocalChangeAt = now().toISOString();
 				deps.host?.notifyDataChanged?.(changedLocalPaths);
 				deps.onLocalFilesWritten?.(changedLocalPaths);
 			}

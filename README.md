@@ -48,7 +48,7 @@ Pulled changes go straight into your LearnHarness data folder. LearnHarness has 
 
 The check and the file swap happen in one step, so app saves cannot land in between. If any check fails, GitHub Sync writes nothing and retries at the next quiet moment. Each push adds one commit to your repository, so GitHub history keeps earlier versions. Turning encryption on or off starts that history fresh.
 
-After pull, click **Reload window** to see new chats and graph. Flashcards and plugin settings from your other computer show after you restart LearnHarness, because those plugins read their files only at start. You can keep studying until then: sync merges your reviews with the other computer's cards, so nothing gets lost.
+After pull, the sidebar button changes to **Reload to see updates**. Click it to see new chats and graph. Flashcards and plugin settings from your other computer show after you restart LearnHarness, because those plugins read their files only at start. You can keep studying until then: sync merges your reviews with the other computer's cards, so nothing gets lost.
 
 ## Two computers, same lesson
 

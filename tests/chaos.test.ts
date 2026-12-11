@@ -20,7 +20,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { createFileChangeWatch, createLoadedCopies, createSyncController, type LoadedCopies } from "../src/backend.ts";
+import { createFileChangeWatch, createLoadedCopies, createSyncController, type LoadedCopies, type PublicSyncStatus } from "../src/backend.ts";
 import { createGitHubClient, type FetchLike } from "../src/github.ts";
 import { createEncryptionMeta, LOAD_ONCE_PATHS } from "../src/merge.ts";
 
@@ -321,6 +321,10 @@ function makeDevice(
 		noHost?: { idle: () => boolean; activity: () => number };
 		/** Hears which files sync wrote into the learning folder. */
 		onLocalFilesWritten?: (paths: readonly string[]) => void;
+		/** Hears each state notice that the app would send to its window. */
+		onStateChange?: (status: PublicSyncStatus) => void;
+		/** Clock that the test moves. Wins over `clockIso`. */
+		now?: () => Date;
 	} = {},
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), `lh-chaos-${name}-`));
@@ -337,8 +341,9 @@ function makeDevice(
 		dataFormats: opts.formats ?? { chat: 2, graph: 1, settings: 1 },
 		deviceName: name,
 		...(opts.onLocalFilesWritten ? { onLocalFilesWritten: opts.onLocalFilesWritten } : {}),
+		...(opts.onStateChange ? { onStateChange: opts.onStateChange } : {}),
 		fetchImpl: opts.wrapFetch ? opts.wrapFetch(server.fetchImpl) : server.fetchImpl,
-		now: opts.clockIso ? () => new Date(opts.clockIso!) : () => new Date("2026-11-25T15:30:00Z"),
+		now: opts.now ?? (opts.clockIso ? () => new Date(opts.clockIso!) : () => new Date("2026-11-25T15:30:00Z")),
 		...(opts.noHost
 			? { isIdleFallback: opts.noHost.idle, appActivity: opts.noHost.activity }
 			: {
@@ -1293,7 +1298,7 @@ describe("3-device chaos simulator", () => {
 
 	describe("without app hooks (stock LearnHarness)", () => {
 		/** One device with no write hold whose app events and blob reads the test controls. */
-		function stockDevice(name: string, server: ReturnType<typeof createFakeGitHubServer>, extra: { onLocalFilesWritten?: (paths: readonly string[]) => void } = {}) {
+		function stockDevice(name: string, server: ReturnType<typeof createFakeGitHubServer>, extra: { onLocalFilesWritten?: (paths: readonly string[]) => void; onStateChange?: (status: PublicSyncStatus) => void; now?: () => Date } = {}) {
 			const app = { busy: false, events: 0, onBlobRead: null as null | (() => void) };
 			const dev = makeDevice(name, server, {
 				noHost: { idle: () => !app.busy, activity: () => app.events },
@@ -1447,6 +1452,60 @@ describe("3-device chaos simulator", () => {
 
 				devB.write(cards, JSON.stringify({ version: 1, revision: 2, settings: {}, decks: [], propositions: {}, reviews: [{ id: "r1" }], batches: [] }));
 				assert.equal(watch.changed(), true, "reviews saved by Flashcards still are news");
+			} finally {
+				devA.cleanup();
+				devB.cleanup();
+			}
+		});
+
+		it("stamps the time when sync wrote files here, and keeps the stamp through syncs that wrote none", async () => {
+			const server = createFakeGitHubServer();
+			let clock = new Date("2026-12-10T10:00:00.000Z");
+			const at = (iso: string) => { clock = new Date(iso); };
+			const notices: Array<string | null> = [];
+			const devA = makeDevice("DevA", server);
+			const devB = stockDevice("DevB", server, { now: () => clock, onStateChange: (status) => { notices.push(status.lastLocalChangeAt); } });
+			try {
+				await devA.ctrl.connectPat("tok_a");
+				await devA.ctrl.createAndLinkRepo("local-change-stamp");
+				devA.write("chats/c1.json", chat("One"));
+				await devA.ctrl.sync();
+				await devB.ctrl.connectPat("tok_b");
+				await devB.ctrl.linkExistingRepo("alice/local-change-stamp");
+				assert.equal(devB.ctrl.getStatus().lastLocalChangeAt, null, "nothing written here yet");
+
+				// One pull that writes chats/c1.json here.
+				const pulledAt = "2026-12-10T10:01:00.000Z";
+				at(pulledAt);
+				const pull = await devB.ctrl.sync();
+				assert.equal(pull.changedLocal, true);
+				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "One");
+				assert.equal(devB.ctrl.getStatus().lastLocalChangeAt, pulledAt);
+				assert.equal(notices.at(-1), pulledAt, "the last state notice of the sync already carries the time");
+
+				// One push-only sync: this device wrote nothing.
+				at("2026-12-10T10:02:00.000Z");
+				devB.write("chats/c2.json", JSON.stringify({ id: "c2", title: "Two", messages: [] }));
+				const push = await devB.ctrl.sync();
+				assert.equal(push.changedRemote, true);
+				assert.equal(push.changedLocal, false);
+				assert.equal(devB.ctrl.getStatus().lastLocalChangeAt, pulledAt, "push-only sync leaves the stamp");
+				assert.equal(notices.at(-1), pulledAt);
+
+				// One sync with nothing to do.
+				at("2026-12-10T10:03:00.000Z");
+				assert.equal((await devB.ctrl.sync()).status, "up-to-date");
+				assert.equal(devB.ctrl.getStatus().lastLocalChangeAt, pulledAt, "up-to-date sync leaves the stamp");
+				assert.equal(notices.at(-1), pulledAt);
+
+				// The next pull that writes files moves the stamp, so the checks above can see movement.
+				devA.write("chats/c1.json", chat("Renamed on DevA"));
+				await devA.ctrl.sync();
+				const secondPullAt = "2026-12-10T10:04:00.000Z";
+				at(secondPullAt);
+				assert.equal((await devB.ctrl.sync()).changedLocal, true);
+				assert.equal(devB.ctrl.getStatus().lastLocalChangeAt, secondPullAt);
+				assert.equal(notices.at(-1), secondPullAt);
 			} finally {
 				devA.cleanup();
 				devB.cleanup();

@@ -16,7 +16,7 @@ import type {
 	PluginSubmissionContext,
 } from "learnharness-plugin-api";
 import type { PublicSyncStatus, SyncRunResult } from "./backend.ts";
-import { nextWaitMark, syncActionName, type WaitMark } from "./sync-label.ts";
+import { actionReloads, needsReload, nextWaitMark, syncActionName, type WaitMark } from "./sync-label.ts";
 
 const SYNC_ICON =
 	'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
@@ -53,7 +53,9 @@ function isSafeExternalUri(uri: string): boolean {
 export async function activate(ctx: PluginFrontendContext): Promise<() => void> {
 	let status: PublicSyncStatus | null = null;
 	let bootCheckAwaited = false;
-	let pendingReload: { touchesPluginData: boolean } | null = null;
+	// When this window loaded. Files that sync wrote before it are already on screen. The page
+	// start is never later than the moment the sidebar read its data, so no write slips through.
+	const loadedAt = performance.timeOrigin;
 	// Set when Sync now found LearnHarness busy: the backend retries by itself at the next quiet moment.
 	let waiting: WaitMark | null = null;
 	const listeners = new Set<() => void>();
@@ -67,10 +69,6 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 		const hadMark = waiting !== null;
 		waiting = nextWaitMark(res, status);
 		if (hadMark || waiting) notify();
-		if (!res.changedLocal || status?.hostHooksAvailable) return;
-		pendingReload = {
-			touchesPluginData: Boolean(pendingReload?.touchesPluginData || res.touchesPluginData),
-		};
 	}
 
 	async function refreshStatus(): Promise<PublicSyncStatus | null> {
@@ -198,14 +196,14 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 	});
 
 	function showSyncSummaryDialog(result: SyncRunResult) {
-		const needsReload = Boolean(result.changedLocal && !status?.hostHooksAvailable);
+		const wroteFiles = Boolean(result.changedLocal && !status?.hostHooksAvailable);
 		const dialog = ctx.ui.openDialog(
 			{
 				title: "GitHub Sync",
 				content(container, signal) {
 					const wrap = el("div", "lh-sync-dialog");
 					wrap.append(el("h3", "lh-sync-h3", result.message));
-					if (needsReload) {
+					if (wroteFiles) {
 						wrap.append(
 							el(
 								"p",
@@ -238,7 +236,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						for (const w of result.warnings) wrap.append(el("p", "lh-sync-warn", w));
 					}
 					const btnRow = el("div", "lh-sync-row");
-					if (needsReload) {
+					if (wroteFiles) {
 						const reloadSlot = el("div");
 						btnRow.append(reloadSlot);
 						ctx.ui.mountButton(reloadSlot, {
@@ -253,7 +251,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					container.append(wrap);
 					ctx.ui.mountButton(closeSlot, {
 						label: "Done",
-						variant: needsReload ? "outline" : "default",
+						variant: wroteFiles ? "outline" : "default",
 						onClick: () => dialog.dispose(),
 					}, { signal });
 				},
@@ -267,13 +265,18 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 		icon: SYNC_ICON,
 		shortcut: { scope: "app", defaultBinding: "mod+shift+y" },
 		get name() {
-			return syncActionName(status, waiting);
+			return syncActionName(status, waiting, loadedAt);
 		},
 		disabled: () => Boolean(status?.busy),
 		async run() {
 			const current = status ?? (await refreshStatus());
 			if (!current?.connected || !current.repo || current.encryptionLocked || current.encryptionMismatch) {
 				ctx.app.openSettings();
+				return;
+			}
+			// The label says Reload to see updates: the click reloads, it does not sync.
+			if (actionReloads(current, waiting, loadedAt)) {
+				window.location.reload();
 				return;
 			}
 			try {
@@ -466,7 +469,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				card.append(el("p", "lh-sync-muted", `${s.repo.owner}/${s.repo.repo} · Last synced: ${formatTime(s.lastSyncAt)}`));
 			}
 
-			if (pendingReload && !s.hostHooksAvailable) {
+			if (needsReload(s, loadedAt)) {
 				const reloadBox = el("div", "lh-sync-banner");
 				reloadBox.append(
 					el(
