@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
-import { it } from "node:test";
+import { after, before, it } from "node:test";
 import { createGitHubClient, GitHubApiError, type FetchLike } from "../src/github.ts";
 
 const LIMIT_MS = 200;
 const user = Buffer.from(JSON.stringify({ login: "alice", name: "Alice" }));
 const client = (fetchImpl: FetchLike) => createGitHubClient({ token: "tok", apiBase: "https://api.example.test", requestTimeoutMs: LIMIT_MS, fetchImpl });
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The stall timer does not keep Node running, and these fake requests hold no
+// socket the way real ones do. Without this, Node 22 ends the test file early.
+let keepAlive: ReturnType<typeof setInterval>;
+before(() => { keepAlive = setInterval(() => {}, 1_000); });
+after(() => clearInterval(keepAlive));
 
 /** A body that sends `chunks` pieces of `data`, waiting `gapMs` before each. */
 function slowBody(data: Buffer, chunks: number, gapMs: number): ReadableStream<Uint8Array> {
