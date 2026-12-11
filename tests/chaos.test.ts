@@ -313,7 +313,13 @@ function createFakeGitHubServer() {
 function makeDevice(
 	name: string,
 	server: ReturnType<typeof createFakeGitHubServer>,
-	opts: { formats?: { chat: number; graph: number; settings: number }; clockIso?: string; wrapFetch?: (inner: FetchLike) => FetchLike } = {},
+	opts: {
+		formats?: { chat: number; graph: number; settings: number };
+		clockIso?: string;
+		wrapFetch?: (inner: FetchLike) => FetchLike;
+		/** Run like stock LearnHarness: no write hold, only the idle check and the app event count. */
+		noHost?: { idle: () => boolean; activity: () => number };
+	} = {},
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), `lh-chaos-${name}-`));
 	const learningDir = path.join(root, "data");
@@ -328,14 +334,18 @@ function makeDevice(
 		deviceName: name,
 		fetchImpl: opts.wrapFetch ? opts.wrapFetch(server.fetchImpl) : server.fetchImpl,
 		now: opts.clockIso ? () => new Date(opts.clockIso!) : () => new Date("2026-11-25T15:30:00Z"),
-		host: {
-			acquireHold: () => ({ signal: new AbortController().signal, release() {} }),
-			onIdle: () => () => {},
-			notifyDataChanged: (paths) => {
-				notifiedPaths.push([...(paths ?? [])]);
-			},
-			dataFormats: opts.formats ?? { chat: 2, graph: 1, settings: 1 },
-		},
+		...(opts.noHost
+			? { isIdleFallback: opts.noHost.idle, appActivity: opts.noHost.activity }
+			: {
+				host: {
+					acquireHold: () => ({ signal: new AbortController().signal, release() {} }),
+					onIdle: () => () => {},
+					notifyDataChanged: (paths?: readonly string[]) => {
+						notifiedPaths.push([...(paths ?? [])]);
+					},
+					dataFormats: opts.formats ?? { chat: 2, graph: 1, settings: 1 },
+				},
+			}),
 	});
 	return {
 		root,
@@ -1272,5 +1282,130 @@ describe("3-device chaos simulator", () => {
 		} finally {
 			dev.cleanup();
 		}
+	});
+
+	describe("without app hooks (stock LearnHarness)", () => {
+		/** One device with no write hold whose app events and blob reads the test controls. */
+		function stockDevice(name: string, server: ReturnType<typeof createFakeGitHubServer>) {
+			const app = { busy: false, events: 0, onBlobRead: null as null | (() => void) };
+			const dev = makeDevice(name, server, {
+				noHost: { idle: () => !app.busy, activity: () => app.events },
+				wrapFetch: (inner) => async (input, init) => {
+					const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+					if (url.includes("/git/blobs/") && (init?.method ?? "GET") === "GET" && app.onBlobRead) {
+						const run = app.onBlobRead;
+						app.onBlobRead = null;
+						run();
+					}
+					return inner(input, init);
+				},
+			});
+			return { ...dev, app };
+		}
+		const chat = (title: string) => JSON.stringify({ id: "c1", title, messages: [] });
+
+		it("writes nothing when the app moves during the pull, then lands the pull at the next quiet sync", async () => {
+			const server = createFakeGitHubServer();
+			const devA = makeDevice("DevA", server);
+			const devB = stockDevice("DevB", server);
+			try {
+				await devA.ctrl.connectPat("tok_a");
+				await devA.ctrl.createAndLinkRepo("stock-pull");
+				devA.write("chats/c1.json", chat("One"));
+				await devA.ctrl.sync();
+				await devB.ctrl.connectPat("tok_b");
+				await devB.ctrl.linkExistingRepo("alice/stock-pull");
+				await devB.ctrl.sync();
+
+				devA.write("chats/c1.json", chat("Renamed on A"));
+				await devA.ctrl.sync();
+
+				// A lesson starts on DevB while its sync downloads DevA's change.
+				devB.app.onBlobRead = () => { devB.app.events++; };
+				const first = await devB.ctrl.sync();
+				assert.equal(first.status, "busy");
+				assert.equal(first.changedLocal, false);
+				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "One", "nothing written while the app moved");
+
+				const second = await devB.ctrl.sync();
+				assert.equal(second.status, "synced");
+				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "Renamed on A");
+			} finally {
+				devA.cleanup();
+				devB.cleanup();
+			}
+		});
+
+		it("keeps the push but skips local writes when the app moves after the push, then merges next sync", async () => {
+			const server = createFakeGitHubServer();
+			const devA = makeDevice("DevA", server);
+			const devB = stockDevice("DevB", server);
+			try {
+				await devA.ctrl.connectPat("tok_a");
+				await devA.ctrl.createAndLinkRepo("stock-push");
+				devA.write("chats/c1.json", chat("One"));
+				devA.write("chats/c2.json", JSON.stringify({ id: "c2", title: "Two", messages: [] }));
+				await devA.ctrl.sync();
+				await devB.ctrl.connectPat("tok_b");
+				await devB.ctrl.linkExistingRepo("alice/stock-push");
+				await devB.ctrl.sync();
+
+				devA.write("chats/c1.json", chat("Renamed on A"));
+				await devA.ctrl.sync();
+
+				devB.write("chats/c2.json", JSON.stringify({ id: "c2", title: "Renamed on B", messages: [] }));
+				server.beforeNextRefPatch(() => { devB.app.events++; });
+				const first = await devB.ctrl.sync();
+				assert.equal(first.status, "synced");
+				assert.equal(first.changedLocal, false, "no local file written after the app moved");
+				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "One");
+				assert.equal(JSON.parse(server.headFiles("alice", "stock-push").get("chats/c2.json")!.toString("utf8")).title, "Renamed on B", "the push still landed");
+
+				const second = await devB.ctrl.sync();
+				assert.equal(second.status, "synced");
+				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "Renamed on A");
+				assert.equal(JSON.parse(devB.read("chats/c2.json")!).title, "Renamed on B");
+			} finally {
+				devA.cleanup();
+				devB.cleanup();
+			}
+		});
+
+		it("waits while one lesson or background job runs", async () => {
+			const server = createFakeGitHubServer();
+			const devA = makeDevice("DevA", server);
+			const devB = stockDevice("DevB", server);
+			const running = JSON.stringify({ id: "j1", status: "running" });
+			try {
+				await devA.ctrl.connectPat("tok_a");
+				await devA.ctrl.createAndLinkRepo("stock-busy");
+				devA.write("chats/c1.json", chat("One"));
+				await devA.ctrl.sync();
+				await devB.ctrl.connectPat("tok_b");
+				await devB.ctrl.linkExistingRepo("alice/stock-busy");
+				await devB.ctrl.sync();
+				devA.write("chats/c1.json", chat("Renamed on A"));
+				await devA.ctrl.sync();
+
+				devB.app.busy = true;
+				assert.equal((await devB.ctrl.sync()).status, "busy", "lesson running");
+				devB.app.busy = false;
+
+				devB.write("jobs/j1.json", running);
+				assert.equal((await devB.ctrl.sync()).status, "busy", "job running before the sync");
+				devB.remove("jobs/j1.json");
+
+				devB.app.onBlobRead = () => { devB.write("jobs/j1.json", running); };
+				assert.equal((await devB.ctrl.sync()).status, "busy", "job started during the sync");
+				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "One");
+				devB.remove("jobs/j1.json");
+
+				assert.equal((await devB.ctrl.sync()).status, "synced");
+				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "Renamed on A");
+			} finally {
+				devA.cleanup();
+				devB.cleanup();
+			}
+		});
 	});
 });

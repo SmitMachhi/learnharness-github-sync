@@ -148,7 +148,10 @@ export interface SyncControllerDeps {
 	readonly dataFormats: PluginDataFormats;
 	readonly deviceName?: string;
 	readonly host?: PluginHostControl;
+	/** Without host: true while no lesson runs. Enables the stock-app write guard. */
 	readonly isIdleFallback?: () => boolean;
+	/** Without host: count of app events seen so far. Any change during one sync means the app moved. */
+	readonly appActivity?: () => number;
 	readonly fetchImpl?: FetchLike;
 	readonly apiBase?: string;
 	readonly oauthBase?: string;
@@ -517,6 +520,24 @@ export function createSyncController(deps: SyncControllerDeps) {
 		}
 	}
 
+	/** Stock LearnHarness gives plugins no write hold, so sync checks for itself: no lesson
+	 *  running (isIdleFallback) and no job file still running. Background jobs do not mark
+	 *  their lesson busy, yet they write that lesson's chat when they finish. */
+	function stockAppIdle(): boolean {
+		if (deps.isIdleFallback && !deps.isIdleFallback()) return false;
+		const jobsDir = path.join(deps.learningDirectory, "jobs");
+		let names: string[];
+		try { names = fs.readdirSync(jobsDir); } catch { return true; }
+		for (const name of names) {
+			if (!name.endsWith(".json")) continue;
+			try {
+				const job = JSON.parse(fs.readFileSync(path.join(jobsDir, name), "utf8")) as { status?: unknown };
+				if (job.status === "running") return false;
+			} catch { /* half-written or removed job: the next check sees it settled */ }
+		}
+		return true;
+	}
+
 	/** Paths whose bytes on disk differ from the scan (written, created or removed since). */
 	function filesChangedSince(scanned: ReadonlyMap<string, Buffer>, rels: Iterable<string>): Set<string> {
 		const moved = new Set<string>();
@@ -604,10 +625,12 @@ export function createSyncController(deps: SyncControllerDeps) {
 				if (!hold) {
 					return { status: "busy", message: "LearnHarness is busy (a lesson, job, or extraction is running).", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
 				}
-			} else if (deps.isIdleFallback && !deps.isIdleFallback()) {
-				return { status: "busy", message: "LearnHarness is busy (a lesson is currently running).", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
+			} else if (deps.isIdleFallback && !stockAppIdle()) {
+				return { status: "busy", message: "LearnHarness is busy (a lesson or job is running).", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
 			}
 		}
+		const guardStockWrites = !deps.host && Boolean(deps.isIdleFallback) && !options.skipHold;
+		const activityAtStart = deps.appActivity?.();
 
 		running = true;
 		syncOwners.set(deps.dataDirectory, controllerId);
@@ -621,6 +644,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		const gh = clientFor(creds.token);
 		let changedLocalPaths: string[] = [];
 		let remoteCommitted = false;
+		let deferredLocal = false;
 		// Set once GitHub holds this sync's push and cleared once the base is saved. If the
 		// sync stops in between, it records what this device pushed from as the base, so the
 		// next sync merges later local edits instead of reverting them against a stale base.
@@ -986,9 +1010,16 @@ export function createSyncController(deps: SyncControllerDeps) {
 				// Step 2: Apply local writes atomically via staging dir.
 				if (doLocal) {
 					signal?.throwIfAborted();
+					// Without host there is no hold: if any lesson, job or app event started since
+					// this sync began, write nothing here now and let the next quiet sync land it.
+					const plannedPaths = [...plan.localWrites.keys(), ...plan.localDeletes];
+					deferredLocal = guardStockWrites && (deps.appActivity?.() !== activityAtStart || !stockAppIdle());
+					if (deferredLocal && !remoteCommitted) {
+						return { status: "busy", message: "LearnHarness got busy during sync. Nothing changed; sync runs again at the next quiet moment.", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
+					}
 					// The hold keeps new app saves out, but one admitted just before it, or a
 					// plugin call, can still write after the scan above. Never overwrite it.
-					const moved = filesChangedSince(localFiles, [...plan.localWrites.keys(), ...plan.localDeletes]);
+					const moved = deferredLocal ? new Set(plannedPaths) : filesChangedSince(localFiles, plannedPaths);
 					if (moved.size > 0 && !remoteCommitted) {
 						// Nothing was pushed: plan again from what is on disk now.
 						if (attempt + 1 < MAX_CAS_RETRIES) continue;
@@ -1046,12 +1077,14 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 				return {
 					status: "synced",
-					message: doLocal && doRemote
-						? "Synced changes in both directions."
-						: doLocal
-							? "Pulled latest changes from GitHub."
-							: "Pushed changes to GitHub.",
-					changedLocal: doLocal,
+					message: deferredLocal
+						? "Pushed changes to GitHub. LearnHarness got busy, so this device gets GitHub's changes at the next quiet moment."
+						: doLocal && doRemote
+							? "Synced changes in both directions."
+							: doLocal
+								? "Pulled latest changes from GitHub."
+								: "Pushed changes to GitHub.",
+					changedLocal: doLocal && !deferredLocal,
 					changedRemote: doRemote,
 					touchesPluginData: changedLocalPaths.some(isPluginDataPath),
 					resolutions: plan.resolutions,
@@ -1234,8 +1267,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 			if (deps.host) {
 				hold = deps.host.acquireHold("GitHub Sync is updating encryption");
 				if (!hold) throw new Error("LearnHarness is busy (a lesson, job, or extraction is running).");
-			} else if (deps.isIdleFallback && !deps.isIdleFallback()) {
-				throw new Error("LearnHarness is busy (a lesson is currently running).");
+			} else if (deps.isIdleFallback && !stockAppIdle()) {
+				throw new Error("LearnHarness is busy (a lesson or job is running).");
 			}
 			const opSignal = hold && signal ? AbortSignal.any([signal, hold.signal]) : (hold?.signal ?? signal);
 
@@ -1411,8 +1444,17 @@ export async function beforeQuit(ctx: PluginLifecycleContext): Promise<void> {
 	await controller.sync({ signal: ctx.signal, skipHold: true });
 }
 
+/** App events that mean LearnHarness is writing or about to write learning data. */
+const APP_DATA_EVENTS: ReadonlySet<string> = new Set([
+	"turn-started", "turn-settled", "jobs-changed", "activity-changed", "chats-changed",
+	"sources-changed", "record-changed", "compaction-changed", "side-chats-changed",
+]);
+/** Without host hooks, push after the app has sent no data event for this long. */
+const QUIET_SYNC_MS = 15_000;
+
 export function activate(ctx: PluginBackendContext): () => void {
 	const hostControl = (ctx as PluginBackendContext & { host?: PluginHostControl }).host;
+	let appEvents = 0;
 	const controller = createSyncController({
 		learningDirectory: ctx.learning.directory,
 		dataDirectory: ctx.dataDirectory,
@@ -1421,6 +1463,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		apiBase: process.env.LH_GITHUB_API_BASE,
 		oauthBase: process.env.LH_GITHUB_OAUTH_BASE,
 		isIdleFallback: () => !ctx.learning.listSessions().some((s) => s.busy || s.compacting),
+		appActivity: () => appEvents,
 		onStateChange: (status) => {
 			if (!ctx.signal.aborted) ctx.events.emit("state", status);
 		},
@@ -1533,6 +1576,23 @@ export function activate(ctx: PluginBackendContext): () => void {
 		void controller.sync({ signal: ctx.signal }).catch(() => { /* error recorded in state */ });
 	});
 
+	// Stock app: no idle hook, so push once the app has been quiet for QUIET_SYNC_MS after
+	// its last data event. Every event also counts toward the write guard in sync.
+	let quietTimer: ReturnType<typeof setTimeout> | undefined;
+	const offAppEvents = ctx.events.on((event) => {
+		if (!APP_DATA_EVENTS.has(event.type)) return;
+		appEvents++;
+		if (hostControl || ctx.signal.aborted) return;
+		if (quietTimer) clearTimeout(quietTimer);
+		quietTimer = setTimeout(() => {
+			quietTimer = undefined;
+			const st = controller.getStatus();
+			if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch || st.busy) return;
+			void controller.sync({ signal: ctx.signal }).catch(() => { /* error recorded in state */ });
+		}, QUIET_SYNC_MS);
+		if (typeof quietTimer === "object" && "unref" in quietTimer) quietTimer.unref();
+	});
+
 	// Passive 0-quota ETag polling: quietly auto-pulls when remote moves ahead and the host is idle.
 	const pollTimer = setInterval(() => {
 		if (ctx.signal.aborted) return;
@@ -1548,6 +1608,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	return () => {
 		clearInterval(pollTimer);
+		if (quietTimer) clearTimeout(quietTimer);
+		offAppEvents();
 		offIdle?.();
 		if (activeControllers.get(ctx.dataDirectory) === controller) {
 			activeControllers.delete(ctx.dataDirectory);
