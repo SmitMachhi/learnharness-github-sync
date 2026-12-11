@@ -599,6 +599,10 @@ export function createSyncController(deps: SyncControllerDeps) {
 		const gh = clientFor(creds.token);
 		let changedLocalPaths: string[] = [];
 		let remoteCommitted = false;
+		// Set once GitHub holds this sync's push and cleared once the base is saved. If the
+		// sync stops in between, it records what this device pushed from as the base, so the
+		// next sync merges later local edits instead of reverting them against a stale base.
+		let recordPushedBase: (() => void) | null = null;
 		try {
 			for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
 				signal?.throwIfAborted();
@@ -776,9 +780,14 @@ export function createSyncController(deps: SyncControllerDeps) {
 						throw error;
 					}
 					remoteCommitted = true;
+					recordPushedBase = () => {
+						saveBase(repo, committed.commitSha, portableBase, new Map(), encMeta);
+						writeState({ encryptionEnabled: Boolean(encMeta), encryptionMismatch: false, remoteHeadSha: committed.commitSha, remoteEtag: null, remoteAhead: false });
+					};
 					const freshTree = await gh.fetchTree(repo.owner, repo.repo, committed.commitSha, signal);
 					const freshShas = new Map([...freshTree.entries.entries()].map(([p, e]) => [p, e.sha]));
 					saveBase(repo, committed.commitSha, portableBase, freshShas, encMeta);
+					recordPushedBase = null;
 					writeState({
 						encryptionEnabled: Boolean(encMeta),
 						encryptionLocked: false,
@@ -911,6 +920,22 @@ export function createSyncController(deps: SyncControllerDeps) {
 						});
 						remoteCommitted = true;
 						finalCommitSha = committed.commitSha;
+						const pushedSha = committed.commitSha;
+						recordPushedBase = () => {
+							// Files not yet updated here keep what this device had as their base, so the
+							// next sync pulls them instead of pushing them back as a revert.
+							const applied = new Set(changedLocalPaths);
+							const base = new Map(plan.nextBase);
+							for (const rel of [...plan.localWrites.keys(), ...plan.localDeletes]) {
+								if (applied.has(rel)) continue;
+								const scanned = localFiles.get(rel);
+								if (scanned) base.set(rel, toPortableUpload(rel, scanned));
+								else base.delete(rel);
+							}
+							// No blob SHAs: the next sync downloads files again instead of trusting a cache.
+							saveBase(repo, pushedSha, base, new Map(), encryptionMeta);
+							writeState({ remoteHeadSha: pushedSha, remoteEtag: null, remoteAhead: false });
+						};
 						const freshTree = await gh.fetchTree(repo.owner, repo.repo, committed.commitSha, signal);
 						finalRemoteShas = new Map([...freshTree.entries.entries()].map(([p, e]) => [p, e.sha]));
 					} catch (error) {
@@ -971,6 +996,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 				// Step 3: Persist updated base manifest.
 				saveBase(repo, finalCommitSha, nextBase, remoteShasForBase, encryptionMeta);
+				recordPushedBase = null;
 
 				const freshness = { ...state.sessionFreshness };
 				for (const [rel, buf] of nextBase) {
@@ -1013,6 +1039,10 @@ export function createSyncController(deps: SyncControllerDeps) {
 			}
 			throw new Error("Sync failed after repeated concurrent pushes. Try again.");
 		} catch (error) {
+			if (recordPushedBase) {
+				try { recordPushedBase(); }
+				catch (baseError) { console.error("[github-sync] could not record the pushed base:", baseError); }
+			}
 			if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
 				writeState({ lastError: null });
 				return {

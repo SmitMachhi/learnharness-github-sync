@@ -313,7 +313,7 @@ function createFakeGitHubServer() {
 function makeDevice(
 	name: string,
 	server: ReturnType<typeof createFakeGitHubServer>,
-	opts: { formats?: { chat: number; graph: number; settings: number }; clockIso?: string } = {},
+	opts: { formats?: { chat: number; graph: number; settings: number }; clockIso?: string; wrapFetch?: (inner: FetchLike) => FetchLike } = {},
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), `lh-chaos-${name}-`));
 	const learningDir = path.join(root, "data");
@@ -326,7 +326,7 @@ function makeDevice(
 		dataDirectory: pluginDataDir,
 		dataFormats: opts.formats ?? { chat: 2, graph: 1, settings: 1 },
 		deviceName: name,
-		fetchImpl: server.fetchImpl,
+		fetchImpl: opts.wrapFetch ? opts.wrapFetch(server.fetchImpl) : server.fetchImpl,
 		now: opts.clockIso ? () => new Date(opts.clockIso!) : () => new Date("2026-11-25T15:30:00Z"),
 		host: {
 			acquireHold: () => ({ signal: new AbortController().signal, release() {} }),
@@ -1049,6 +1049,84 @@ describe("3-device chaos simulator", () => {
 			const manifest = JSON.parse(server.headFiles("alice", "unreadable-switch").get("sync-manifest.json")!.toString("utf8"));
 			assert.equal(manifest.encryption?.enabled, true, "remote stays encrypted after the refused switch");
 			assert.equal(server.headFiles("alice", "unreadable-switch").has(graph), true, "the file stays on GitHub");
+		} finally {
+			dev.cleanup();
+		}
+	});
+
+	it("records what it pushed when a sync stops after the push, so a peer's later undo is not reverted", async () => {
+		const server = createFakeGitHubServer();
+		const devA = makeDevice("DevA", server);
+		const devB = makeDevice("DevB", server);
+		const padFile = "core-plugin-data/drawing-pad/settings.json";
+		const pad = (fields: Record<string, unknown>) => JSON.stringify({ revision: 1, darkInkColor: "#ffffff", lightInkColor: "#000000", imageScale: 50, ...fields });
+		try {
+			await devA.ctrl.connectPat("tok_a");
+			await devA.ctrl.createAndLinkRepo("stop-after-push");
+			devA.write(padFile, pad({}));
+			devA.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			await devA.ctrl.sync();
+			await devB.ctrl.connectPat("tok_b");
+			await devB.ctrl.linkExistingRepo("alice/stop-after-push");
+			await devB.ctrl.sync();
+
+			// DevA edits the chat so DevB's next sync has something to pull after its push.
+			devA.write("chats/c1.json", JSON.stringify({ id: "c1", title: "From A", messages: [] }));
+			await devA.ctrl.sync();
+			// DevB changes the ink colour; its sync is cancelled after GitHub takes the push.
+			devB.write(padFile, pad({ revision: 2, darkInkColor: "#111111" }));
+			const stop = new AbortController();
+			server.beforeNextRefPatch(() => stop.abort());
+			const cancelled = await devB.ctrl.sync({ signal: stop.signal });
+			assert.equal(cancelled.status, "cancelled");
+			assert.equal(cancelled.changedRemote, true);
+
+			// DevA picks up DevB's colour, then puts the original settings back exactly.
+			await devA.ctrl.sync();
+			assert.equal(JSON.parse(devA.read(padFile)!).darkInkColor, "#111111");
+			devA.write(padFile, pad({}));
+			await devA.ctrl.sync();
+
+			// With the old base, the original file looks unchanged on GitHub and DevB would push #111111 back.
+			const finished = await devB.ctrl.sync();
+			assert.equal(finished.status, "synced");
+			assert.equal(JSON.parse(devB.read(padFile)!).darkInkColor, "#ffffff", "the peer's undo is kept");
+			assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "From A");
+			const remote = JSON.parse(server.headFiles("alice", "stop-after-push").get(padFile)!.toString("utf8"));
+			assert.equal(remote.darkInkColor, "#ffffff");
+		} finally {
+			devA.cleanup();
+			devB.cleanup();
+		}
+	});
+
+	it("records the encryption switch it pushed when the connection drops right after the push", async () => {
+		const server = createFakeGitHubServer();
+		let swapped = false;
+		const dev = makeDevice("Dev", server, {
+			wrapFetch: (inner) => async (url, init) => {
+				const res = await inner(url, init);
+				if (String(url).endsWith("/graphql")) swapped = true;
+				// The connection drops on the first read after the branch moved.
+				else if (swapped && /\/git\/commits\//.test(String(url))) throw new Error("connection lost");
+				return res;
+			},
+		});
+		try {
+			await dev.ctrl.connectPat("tok");
+			await dev.ctrl.createAndLinkRepo("stop-after-switch");
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			await dev.ctrl.sync();
+			await assert.rejects(() => dev.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" }));
+			swapped = false;
+
+			const repo = server.repos.get("alice/stop-after-switch")!;
+			const status = dev.ctrl.getStatus();
+			assert.equal(status.encryptionEnabled, true, "this device knows GitHub is encrypted now");
+			assert.equal(status.remoteHeadSha, repo.refs.get("main"), "and which commit it pushed");
+			const result = await dev.ctrl.sync();
+			assert.notEqual(result.status, "locked", "no passphrase needed");
+			assert.equal(dev.ctrl.getStatus().encryptionLocked, false);
 		} finally {
 			dev.cleanup();
 		}
