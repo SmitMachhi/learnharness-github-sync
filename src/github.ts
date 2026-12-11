@@ -46,6 +46,8 @@ export interface GitHubClientConfig {
 	readonly apiBase?: string;
 	readonly oauthBase?: string;
 	readonly fetchImpl?: FetchLike;
+	/** Longest one GitHub request may go with no data moving. Default 60 s. */
+	readonly requestTimeoutMs?: number;
 }
 
 export interface DeviceCodeStart {
@@ -98,6 +100,58 @@ const DEFAULT_OAUTH_BASE = "https://github.com";
 const USER_AGENT = "LearnHarness-GitHub-Sync/1.0";
 const DEFAULT_CONCURRENCY = 6;
 const MAX_RATE_LIMIT_RETRIES = 3;
+/** A stalled request must not keep the write hold forever: fail the sync cleanly instead.
+ *  Counts time with no progress, so a big file on a slow connection still finishes. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const UPLOAD_BYTES_PER_SECOND = 256 * 1024;
+
+/** Aborts a request once no data has moved for `idleMs`. The first wait (before the
+ *  answer starts) also gets `firstExtraMs`. `watch` wraps the response body so each
+ *  chunk read restarts the clock and the end of the body stops it. */
+function stallWatch(idleMs: number, firstExtraMs: number) {
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const arm = (ms: number) => {
+		if (timer !== undefined) clearTimeout(timer);
+		timer = setTimeout(() => {
+			controller.abort(new GitHubApiError("network", `GitHub did not answer within ${Math.round(idleMs / 1000)} seconds.`));
+		}, ms);
+		if (typeof timer === "object" && "unref" in timer) timer.unref();
+	};
+	const stop = () => { if (timer !== undefined) clearTimeout(timer); timer = undefined; };
+	const stalled = new Promise<never>((_, reject) => {
+		controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+	});
+	stalled.catch(() => {});
+	arm(idleMs + firstExtraMs);
+	return {
+		signal: controller.signal,
+		stop,
+		watch(res: Response): Response {
+			if (!res.body || res.status === 204 || res.status === 304) { stop(); return res; }
+			arm(idleMs);
+			const reader = res.body.getReader();
+			const body = new ReadableStream<Uint8Array>({
+				async pull(out) {
+					try {
+						const { done, value } = await Promise.race([reader.read(), stalled]);
+						if (done) { stop(); out.close(); return; }
+						arm(idleMs);
+						out.enqueue(value);
+					} catch (error) {
+						stop();
+						out.error(error);
+					}
+				},
+				cancel(reason) {
+					stop();
+					return reader.cancel(reason);
+				},
+			});
+			return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+		},
+	};
+}
 const MAX_AUTO_RETRY_WAIT_SEC = 10;
 const UPDATE_REFS_MUTATION =
 	"mutation($repositoryId: ID!, $refUpdates: [RefUpdate!]!) { updateRefs(input: { repositoryId: $repositoryId, refUpdates: $refUpdates }) { clientMutationId } }";
@@ -241,6 +295,7 @@ export function createGitHubClient(config: GitHubClientConfig) {
 	const apiBase = (config.apiBase ?? DEFAULT_API_BASE).replace(/\/+$/, "");
 	const oauthBase = (config.oauthBase ?? DEFAULT_OAUTH_BASE).replace(/\/+$/, "");
 	const fetchImpl = config.fetchImpl ?? fetch;
+	const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
 	async function apiFetch(
 		endpoint: string,
@@ -259,19 +314,26 @@ export function createGitHubClient(config: GitHubClientConfig) {
 			headers["Content-Type"] = "application/json";
 			body = JSON.stringify(init.body);
 		}
+		// Until the answer starts, an upload also gets time by size (fetch reports no upload progress).
+		const uploadAllowanceMs = body ? Math.ceil(Buffer.byteLength(body) / UPLOAD_BYTES_PER_SECOND) * 1000 : 0;
 		for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt++) {
 			let res: Response;
+			const stall = stallWatch(requestTimeoutMs, uploadAllowanceMs);
 			try {
 				res = await fetchImpl(`${apiBase}${endpoint}`, {
 					method: init.method ?? "GET",
 					headers,
 					body,
-					signal: init.signal,
+					signal: init.signal ? AbortSignal.any([init.signal, stall.signal]) : stall.signal,
 				});
 			} catch (error) {
+				stall.stop();
 				if (init.signal?.aborted) throw error;
+				if (stall.signal.aborted) throw stall.signal.reason;
 				throw new GitHubApiError("network", `Network error contacting GitHub: ${error instanceof Error ? error.message : String(error)}`);
 			}
+			// The caller reads the body after this returns: keep watching it for stalls.
+			res = stall.watch(res);
 			if (res.status === 304 || res.ok) return res;
 			const text = await res.text().catch(() => "");
 			const apiError = classifyError(res.status, text, res.headers);
