@@ -63,6 +63,7 @@ import {
 	isChatPath,
 	isForeignRepo,
 	isJobPath,
+	isPluginDataPath,
 	isSettledJobContent,
 	MAX_BLOB_BYTES,
 	normalizeRelPath,
@@ -493,8 +494,26 @@ export function createSyncController(deps: SyncControllerDeps) {
 		}
 	}
 
-	/** Stage every local write, verify SHA-256 + JSON validity, then swap atomically. */
-	function applyLocalChangesStaged(writes: ReadonlyMap<string, Buffer>, deletes: ReadonlySet<string>): void {
+	/** Paths whose bytes on disk differ from the scan (written, created or removed since). */
+	function filesChangedSince(scanned: ReadonlyMap<string, Buffer>, rels: Iterable<string>): Set<string> {
+		const moved = new Set<string>();
+		for (const rel of rels) {
+			let current: Buffer | undefined;
+			try { current = fs.readFileSync(path.join(deps.learningDirectory, ...rel.split("/"))); }
+			catch (error) {
+				// A path under a plain file cannot exist: Windows reports ENOENT for it, Linux and macOS ENOTDIR.
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code !== "ENOENT" && code !== "ENOTDIR") { moved.add(rel); continue; }
+			}
+			const before = scanned.get(rel);
+			if (before === undefined ? current !== undefined : current === undefined || !before.equals(current)) moved.add(rel);
+		}
+		return moved;
+	}
+
+	/** Stage every local write, verify SHA-256 + JSON validity, then swap atomically.
+	 *  `applied` collects each path as it lands, so a partial failure still reports them. */
+	function applyLocalChangesStaged(writes: ReadonlyMap<string, Buffer>, deletes: ReadonlySet<string>, applied: string[] = []): void {
 		if (writes.size === 0 && deletes.size === 0) return;
 		const stagingDir = path.join(deps.dataDirectory, "staging", randomUUID());
 		fs.mkdirSync(stagingDir, { recursive: true });
@@ -521,12 +540,14 @@ export function createSyncController(deps: SyncControllerDeps) {
 				fs.mkdirSync(path.dirname(item.targetPath), { recursive: true });
 				const content = fs.readFileSync(item.stagePath);
 				atomicWriteFile(item.targetPath, content);
+				applied.push(item.rel);
 			}
 			for (const rel of deletes) {
 				const target = path.join(deps.learningDirectory, ...rel.split("/"));
 				try { fs.unlinkSync(target); } catch (err) {
 					if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 				}
+				applied.push(rel);
 			}
 		} finally {
 			fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -859,30 +880,61 @@ export function createSyncController(deps: SyncControllerDeps) {
 					writeCreds({ encryptionKey: encKey.toString("base64") });
 				}
 
-				// Step 2: Apply local writes atomically via staging dir.
-				if (doLocal) {
-					signal?.throwIfAborted();
-					applyLocalChangesStaged(plan.localWrites, plan.localDeletes);
-					changedLocalPaths = [...plan.localWrites.keys(), ...plan.localDeletes];
-				}
-
-				// Step 3: Persist updated base manifest, preserving prior remoteBlobSha for skipped paths so blob cache is never poisoned.
+				// Preserve prior remoteBlobSha for skipped paths so blob cache is never poisoned.
 				const remoteShasForBase = new Map(finalRemoteShas);
 				for (const skipped of skippedPaths) {
 					const prevSha = loadedBase.meta.files[skipped]?.remoteBlobSha;
 					if (prevSha) remoteShasForBase.set(skipped, prevSha);
 					else remoteShasForBase.delete(skipped);
 				}
-				saveBase(repo, finalCommitSha, plan.nextBase, remoteShasForBase, encryptionMeta);
+				const nextBase = new Map(plan.nextBase);
+				let localWrites: ReadonlyMap<string, Buffer> = plan.localWrites;
+				let localDeletes: ReadonlySet<string> = plan.localDeletes;
+
+				// Step 2: Apply local writes atomically via staging dir.
+				if (doLocal) {
+					signal?.throwIfAborted();
+					// The hold keeps new app saves out, but one admitted just before it, or a
+					// plugin call, can still write after the scan above. Never overwrite it.
+					const moved = filesChangedSince(localFiles, [...plan.localWrites.keys(), ...plan.localDeletes]);
+					if (moved.size > 0 && !remoteCommitted) {
+						// Nothing was pushed: plan again from what is on disk now.
+						if (attempt + 1 < MAX_CAS_RETRIES) continue;
+						throw new Error("Files kept changing while syncing. Nothing on this device was overwritten. Sync again.");
+					}
+					if (moved.size > 0) {
+						// GitHub already holds this push. Leave the changed files for the next sync, and
+						// record what this device pushed from as their base, so that sync merges the
+						// new edit with the remote instead of treating either side as a revert.
+						localWrites = new Map([...plan.localWrites].filter(([rel]) => !moved.has(rel)));
+						localDeletes = new Set([...plan.localDeletes].filter((rel) => !moved.has(rel)));
+						for (const rel of moved) {
+							const scanned = localFiles.get(rel);
+							if (scanned) nextBase.set(rel, toPortableUpload(rel, scanned));
+							else nextBase.delete(rel);
+							remoteShasForBase.delete(rel);
+						}
+					}
+					const applied: string[] = [];
+					try {
+						applyLocalChangesStaged(localWrites, localDeletes, applied);
+					} finally {
+						// Even a partial apply changed files the app and plugins hold in memory.
+						changedLocalPaths = applied;
+					}
+				}
+
+				// Step 3: Persist updated base manifest.
+				saveBase(repo, finalCommitSha, nextBase, remoteShasForBase, encryptionMeta);
 
 				const freshness = { ...state.sessionFreshness };
-				for (const [rel, buf] of plan.nextBase) {
+				for (const [rel, buf] of nextBase) {
 					if (!isChatPath(rel)) continue;
 					const chatId = rel.slice("chats/".length, -".json".length);
 					const info = extractChatFreshness(buf);
 					if (info) freshness[chatId] = info;
 				}
-				for (const rel of plan.localDeletes) {
+				for (const rel of localDeletes) {
 					if (isChatPath(rel)) delete freshness[rel.slice("chats/".length, -".json".length)];
 				}
 
@@ -909,7 +961,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 							: "Pushed changes to GitHub.",
 					changedLocal: doLocal,
 					changedRemote: doRemote,
-					touchesPluginData: doLocal && plan.touchesPluginData,
+					touchesPluginData: changedLocalPaths.some(isPluginDataPath),
 					resolutions: plan.resolutions,
 					warnings: allWarnings,
 				};

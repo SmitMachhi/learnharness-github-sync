@@ -848,4 +848,81 @@ describe("3-device chaos simulator", () => {
 			devB.cleanup();
 		}
 	});
+
+	it("never overwrites an app save that lands while the sync is pushing, and merges it on the next sync", async () => {
+		const server = createFakeGitHubServer();
+		const devA = makeDevice("DevA", server);
+		const devB = makeDevice("DevB", server);
+		const padFile = "core-plugin-data/drawing-pad/settings.json";
+		const pad = (fields: Record<string, unknown>) => JSON.stringify({ revision: 1, darkInkColor: "#ffffff", lightInkColor: "#000000", imageScale: 50, ...fields });
+		try {
+			await devA.ctrl.connectPat("tok_a");
+			await devA.ctrl.createAndLinkRepo("save-during-push");
+			devA.write(padFile, pad({}));
+			devA.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			await devA.ctrl.sync();
+			await devB.ctrl.connectPat("tok_b");
+			await devB.ctrl.linkExistingRepo("alice/save-during-push");
+			await devB.ctrl.sync();
+
+			// DevA changes the image scale and pushes.
+			devA.write(padFile, pad({ revision: 2, imageScale: 80 }));
+			await devA.ctrl.sync();
+
+			// DevB has its own edit to push, so its sync pushes and then pulls the pad file.
+			devB.write("chats/c1.json", JSON.stringify({ id: "c1", title: "Renamed on B", messages: [] }));
+			// While DevB's push is in flight, DevB's app saves a new ink colour.
+			server.beforeNextRefPatch(() => { devB.write(padFile, pad({ revision: 2, darkInkColor: "#123456" })); });
+			const first = await devB.ctrl.sync();
+			assert.equal(first.status, "synced");
+			assert.equal(JSON.parse(devB.read(padFile)!).darkInkColor, "#123456", "the save made during the push survives");
+			assert.equal(first.touchesPluginData, false, "no plugin data file landed on this device");
+
+			const second = await devB.ctrl.sync();
+			assert.equal(second.status, "synced");
+			assert.equal(second.touchesPluginData, true, "the merged pad file landed on this device");
+			const merged = JSON.parse(devB.read(padFile)!);
+			assert.equal(merged.darkInkColor, "#123456");
+			assert.equal(merged.imageScale, 80, "the peer's change is merged in, not reverted");
+			const remote = JSON.parse(server.headFiles("alice", "save-during-push").get(padFile)!.toString("utf8"));
+			assert.equal(remote.darkInkColor, "#123456");
+			assert.equal(remote.imageScale, 80);
+		} finally {
+			devA.cleanup();
+			devB.cleanup();
+		}
+	});
+
+	it("tells the app which files landed when applying remote changes fails partway", async () => {
+		const server = createFakeGitHubServer();
+		const devA = makeDevice("DevA", server);
+		const devB = makeDevice("DevB", server);
+		const padFile = "core-plugin-data/drawing-pad/settings.json";
+		const chat = (title: string) => JSON.stringify({ id: "c1", title, messages: [] });
+		try {
+			await devA.ctrl.connectPat("tok_a");
+			await devA.ctrl.createAndLinkRepo("partial-apply");
+			devA.write("chats/c1.json", chat("v1"));
+			devA.write(padFile, JSON.stringify({ revision: 1, imageScale: 50 }));
+			await devA.ctrl.sync();
+			await devB.ctrl.connectPat("tok_b");
+			await devB.ctrl.linkExistingRepo("alice/partial-apply");
+			await devB.ctrl.sync();
+
+			devA.write("chats/c1.json", chat("v2"));
+			devA.write(padFile, JSON.stringify({ revision: 2, imageScale: 80 }));
+			await devA.ctrl.sync();
+
+			// A plain file where DevB's drawing-pad folder belongs lets the chat land, then fails the pad write.
+			fs.rmSync(path.join(devB.learningDir, "core-plugin-data", "drawing-pad"), { recursive: true });
+			fs.writeFileSync(path.join(devB.learningDir, "core-plugin-data", "drawing-pad"), "in the way");
+			devB.notifiedPaths.length = 0;
+			await assert.rejects(() => devB.ctrl.sync());
+			assert.deepEqual(devB.notifiedPaths.flat(), ["chats/c1.json"], "the app hears about the file that did change");
+			assert.match(devB.read("chats/c1.json") ?? "", /v2/);
+		} finally {
+			devA.cleanup();
+			devB.cleanup();
+		}
+	});
 });
