@@ -682,6 +682,12 @@ export function createSyncController(deps: SyncControllerDeps) {
 					} else if (!remoteManifest?.encryption?.enabled && state.encryptionEnabled && !options.orphanReset && !options.pullOnly) {
 						writeState({ encryptionMismatch: true, lastError: "This repository is now unencrypted on GitHub, while this device expects encryption." });
 						throw new Error("This repository is now unencrypted on GitHub, while this device expects encryption.");
+					} else if (!remoteManifest?.encryption?.enabled && options.initialEncryption) {
+						// Encryption was asked for when linking, but another device pushed unencrypted
+						// data first. Never push this device's data unencrypted without asking.
+						const message = "Another device put unencrypted data in this repository before encryption was set up. Accept it unencrypted, or enable encryption from Settings.";
+						writeState({ encryptionEnabled: true, encryptionMismatch: true, lastError: message });
+						throw new Error(message);
 					}
 
 					if (!options.orphanReset) {

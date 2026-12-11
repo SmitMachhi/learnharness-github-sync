@@ -979,4 +979,40 @@ describe("3-device chaos simulator", () => {
 			devB.cleanup();
 		}
 	});
+
+	it("refuses to push unencrypted when encryption was asked for but another device pushed plain data first", async () => {
+		const server = createFakeGitHubServer();
+		const devA = makeDevice("DevA", server);
+		const devB = makeDevice("DevB", server);
+		try {
+			await devA.ctrl.connectPat("tok_a");
+			await devA.ctrl.createAndLinkRepo("plain-first");
+			devA.write("chats/c1.json", JSON.stringify({ id: "c1", title: "Plain", messages: [] }));
+			await devA.ctrl.sync();
+			const headBefore = server.headFiles("alice", "plain-first");
+
+			await devB.ctrl.connectPat("tok_b");
+			await devB.ctrl.linkExistingRepo("alice/plain-first");
+			devB.write("chats/c2.json", JSON.stringify({ id: "c2", title: "Secret", messages: [] }));
+			const initialEncryption = createEncryptionMeta("my-strong-passphrase");
+			await assert.rejects(() => devB.ctrl.sync({ initialEncryption }), /unencrypted data in this repository/);
+			assert.equal(devB.ctrl.getStatus().encryptionMismatch, true, "asks the learner to choose");
+			assert.equal(server.headFiles("alice", "plain-first").has("chats/c2.json"), false, "nothing pushed in plain text");
+			assert.equal(server.headFiles("alice", "plain-first").size, headBefore.size);
+			// The message offers turning encryption on from Settings: that path must work.
+			await devB.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" });
+			assert.equal(devB.ctrl.getStatus().encryptionEnabled, true);
+			assert.equal(devB.ctrl.getStatus().encryptionMismatch, false);
+			assert.equal(server.headFiles("alice", "plain-first").has("chats/c2.json"), true, "pushed once encrypted");
+			assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "Plain", "the peer's data was pulled first");
+			for (const repo of server.repos.values()) {
+				for (const blob of repo.blobs.values()) {
+					assert.equal(blob.toString("utf8").includes("Secret"), false, "no blob ever held the chat in plain text");
+				}
+			}
+		} finally {
+			devA.cleanup();
+			devB.cleanup();
+		}
+	});
 });
