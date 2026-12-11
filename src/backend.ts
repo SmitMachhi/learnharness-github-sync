@@ -956,7 +956,9 @@ export function createSyncController(deps: SyncControllerDeps) {
 				return { ahead: after.remoteAhead };
 			}
 			const ahead = head.status === "head" && Boolean(head.commitSha) && head.commitSha !== after.remoteHeadSha;
-			writeState({ remoteEtag: head.etag ?? null, remoteAhead: ahead });
+			// The stored ETag must always describe remoteHeadSha: sync's 304 shortcut trusts it to mean
+			// "remote still equals our base". Keep the old one while the remote is ahead.
+			writeState(ahead ? { remoteAhead: true } : { remoteEtag: head.etag ?? null, remoteAhead: false });
 			return { ahead };
 		} catch {
 			return { ahead: readState().remoteAhead };

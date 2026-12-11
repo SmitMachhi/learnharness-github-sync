@@ -704,4 +704,33 @@ describe("3-device chaos simulator", () => {
 			dev2.cleanup();
 		}
 	});
+
+	it("pulls a peer's push after the remote-ahead poll when this device has no edits", async () => {
+		const server = createFakeGitHubServer();
+		const dev1 = makeDevice("WinPC", server);
+		const dev2 = makeDevice("MacBook", server);
+		try {
+			await dev1.ctrl.connectPat("github_pat_dev1");
+			await dev1.ctrl.createAndLinkRepo("learnharness-data");
+			dev1.write("chats/c1.json", JSON.stringify({ id: "c1", title: "T", messages: [{ id: "m1", role: "user", content: "v1" }] }));
+			await dev1.ctrl.sync();
+			await dev2.ctrl.connectPat("github_pat_dev2");
+			await dev2.ctrl.linkExistingRepo("alice/learnharness-data");
+			await dev2.ctrl.sync();
+
+			dev1.write("chats/c1.json", JSON.stringify({ id: "c1", title: "T", messages: [{ id: "m1", role: "user", content: "v1" }, { id: "m2", role: "user", content: "v2" }] }));
+			await dev1.ctrl.sync();
+
+			// The 60 s poll sees the peer's push, then auto-sync runs with no local edits.
+			assert.equal((await dev2.ctrl.checkRemoteAhead()).ahead, true);
+			assert.equal((await dev2.ctrl.checkRemoteAhead()).ahead, true, "a second poll must still report the remote ahead");
+			const result = await dev2.ctrl.sync();
+			assert.equal(result.status, "synced");
+			assert.match(dev2.read("chats/c1.json") ?? "", /"v2"/);
+			assert.equal((await dev2.ctrl.checkRemoteAhead()).ahead, false);
+		} finally {
+			dev1.cleanup();
+			dev2.cleanup();
+		}
+	});
 });
