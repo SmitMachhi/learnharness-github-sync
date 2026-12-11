@@ -1358,6 +1358,7 @@ describe("3-device chaos simulator", () => {
 				const first = await devB.ctrl.sync();
 				assert.equal(first.status, "synced");
 				assert.equal(first.changedLocal, false, "no local file written after the app moved");
+				assert.equal(first.deferred, true, "tells the scheduler to try again");
 				assert.equal(JSON.parse(devB.read("chats/c1.json")!).title, "One");
 				assert.equal(JSON.parse(server.headFiles("alice", "stock-push").get("chats/c2.json")!.toString("utf8")).title, "Renamed on B", "the push still landed");
 

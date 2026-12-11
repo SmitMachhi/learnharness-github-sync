@@ -140,6 +140,31 @@ export interface SyncRunResult {
 	readonly touchesPluginData: boolean;
 	readonly resolutions: ResolutionNote[];
 	readonly warnings: string[];
+	/** True when GitHub's changes still wait to land here because the app got busy. */
+	readonly deferred?: boolean;
+}
+
+/** Runs `attempt` once no `poke` has arrived for `delayMs`, and again after the same
+ *  delay while it answers "retry". Used to sync on quiet moments without host hooks. */
+export function createQuietScheduler(delayMs: number, attempt: () => Promise<"done" | "retry">) {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let disposed = false;
+	const arm = () => {
+		if (disposed) return;
+		if (timer) clearTimeout(timer);
+		timer = setTimeout(() => {
+			timer = undefined;
+			void attempt().then((next) => { if (next === "retry") arm(); }, () => { /* error recorded in state */ });
+		}, delayMs);
+		if (typeof timer === "object" && "unref" in timer) timer.unref();
+	};
+	return {
+		poke: arm,
+		dispose() {
+			disposed = true;
+			if (timer) clearTimeout(timer);
+		},
+	};
 }
 
 export interface SyncControllerDeps {
@@ -1085,6 +1110,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 								? "Pulled latest changes from GitHub."
 								: "Pushed changes to GitHub.",
 					changedLocal: doLocal && !deferredLocal,
+					deferred: deferredLocal,
 					changedRemote: doRemote,
 					touchesPluginData: changedLocalPaths.some(isPluginDataPath),
 					resolutions: plan.resolutions,
@@ -1578,19 +1604,18 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	// Stock app: no idle hook, so push once the app has been quiet for QUIET_SYNC_MS after
 	// its last data event. Every event also counts toward the write guard in sync.
-	let quietTimer: ReturnType<typeof setTimeout> | undefined;
+	// Busy, or pushed but GitHub's changes still waiting here: try again after the next quiet stretch.
+	const quietSync = createQuietScheduler(QUIET_SYNC_MS, async () => {
+		const st = controller.getStatus();
+		if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch) return "done";
+		if (st.busy) return "retry";
+		const res = await controller.sync({ signal: ctx.signal });
+		return res.status === "busy" || res.deferred ? "retry" : "done";
+	});
 	const offAppEvents = ctx.events.on((event) => {
 		if (!APP_DATA_EVENTS.has(event.type)) return;
 		appEvents++;
-		if (hostControl || ctx.signal.aborted) return;
-		if (quietTimer) clearTimeout(quietTimer);
-		quietTimer = setTimeout(() => {
-			quietTimer = undefined;
-			const st = controller.getStatus();
-			if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch || st.busy) return;
-			void controller.sync({ signal: ctx.signal }).catch(() => { /* error recorded in state */ });
-		}, QUIET_SYNC_MS);
-		if (typeof quietTimer === "object" && "unref" in quietTimer) quietTimer.unref();
+		if (!hostControl && !ctx.signal.aborted) quietSync.poke();
 	});
 
 	// Passive 0-quota ETag polling: quietly auto-pulls when remote moves ahead and the host is idle.
@@ -1608,7 +1633,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	return () => {
 		clearInterval(pollTimer);
-		if (quietTimer) clearTimeout(quietTimer);
+		quietSync.dispose();
 		offAppEvents();
 		offIdle?.();
 		if (activeControllers.get(ctx.dataDirectory) === controller) {
