@@ -1131,4 +1131,74 @@ describe("3-device chaos simulator", () => {
 			dev.cleanup();
 		}
 	});
+
+	it("refuses to link, relink or disconnect while a sync runs", async () => {
+		const server = createFakeGitHubServer();
+		const dev = makeDevice("Dev", server);
+		try {
+			await dev.ctrl.connectPat("tok");
+			await dev.ctrl.createAndLinkRepo("mid-sync");
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			const errors: Record<string, unknown> = {};
+			const attempt = async (name: string, fn: () => unknown) => {
+				try { await fn(); } catch (error) { errors[name] = error; }
+			};
+			server.beforeNextRefPatch(async () => {
+				await attempt("disconnect", () => dev.ctrl.disconnect());
+				await attempt("link", () => dev.ctrl.linkExistingRepo("alice/other"));
+				await attempt("create", () => dev.ctrl.createAndLinkRepo("another-repo"));
+				await attempt("accept", () => dev.ctrl.acceptUnencryptedRemote());
+			});
+			const first = await dev.ctrl.sync();
+			assert.equal(first.status, "synced");
+			for (const name of ["disconnect", "link", "create", "accept"]) {
+				assert.match(String(errors[name]), /A sync is running/, `${name} is refused`);
+			}
+			const status = dev.ctrl.getStatus();
+			assert.equal(status.connected, true);
+			assert.equal(status.repo?.repo, "mid-sync");
+			// Once the sync ended, the same calls work again.
+			dev.ctrl.disconnect();
+			assert.equal(dev.ctrl.getStatus().connected, false);
+		} finally {
+			dev.cleanup();
+		}
+	});
+
+	it("lets only one controller sync a data folder at a time", async () => {
+		const server = createFakeGitHubServer();
+		const dev = makeDevice("Dev", server);
+		// The same folder, as after turning the plugin off and on while a sync still runs.
+		const second = createSyncController({
+			learningDirectory: dev.learningDir,
+			dataDirectory: dev.pluginDataDir,
+			dataFormats: { chat: 2, graph: 1, settings: 1 },
+			deviceName: "Dev",
+			fetchImpl: server.fetchImpl,
+			host: {
+				acquireHold: () => ({ signal: new AbortController().signal, release() {} }),
+				onIdle: () => () => {},
+				notifyDataChanged: () => {},
+				dataFormats: { chat: 2, graph: 1, settings: 1 },
+			},
+		});
+		try {
+			await dev.ctrl.connectPat("tok");
+			await dev.ctrl.createAndLinkRepo("one-owner");
+			dev.write("chats/c1.json", JSON.stringify({ id: "c1", title: "One", messages: [] }));
+			let secondResult: { status: string } | null = null;
+			let secondDisconnect: unknown = null;
+			server.beforeNextRefPatch(async () => {
+				secondResult = await second.sync();
+				try { second.disconnect(); } catch (error) { secondDisconnect = error; }
+			});
+			const first = await dev.ctrl.sync();
+			assert.equal(first.status, "synced");
+			assert.equal(secondResult!.status, "busy", "the second controller waits its turn");
+			assert.match(String(secondDisconnect), /A sync is running/);
+			assert.equal((await second.sync()).status, "up-to-date", "free once the first sync ended");
+		} finally {
+			dev.cleanup();
+		}
+	});
 });

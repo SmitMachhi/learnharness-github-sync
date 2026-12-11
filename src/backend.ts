@@ -334,6 +334,10 @@ function deviceFlowScopeForClientId(clientId: string): string | undefined {
 	return /^Iv/i.test(clientId.trim()) ? undefined : "repo";
 }
 
+/** Which controller is syncing each data folder. A controller left over from before the
+ *  plugin was turned off and on again may still be finishing; the new one waits for it. */
+const syncOwners = new Map<string, symbol>();
+
 export function createSyncController(deps: SyncControllerDeps) {
 	const stateFile = path.join(deps.dataDirectory, "state.json");
 	const credFile = path.join(deps.dataDirectory, "credentials.json");
@@ -341,6 +345,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 	const now = deps.now ?? (() => new Date());
 
 	let running = false;
+	const controllerId = Symbol("github-sync-controller");
 	let activeCancelController: AbortController | null = null;
 	let pendingDevice: (DeviceCodeStart & { clientId: string }) | null = null;
 	let pollInFlight: Promise<
@@ -383,6 +388,14 @@ export function createSyncController(deps: SyncControllerDeps) {
 		atomicWriteFile(stateFile, `${JSON.stringify(next, null, "\t")}\n`, 0o600);
 		deps.onStateChange?.(buildStatus(next));
 		return next;
+	}
+
+	/** Repo and key changes mid-sync would mix two repos' data. Ask to wait instead. */
+	function assertNotSyncing(): void {
+		const owner = syncOwners.get(deps.dataDirectory);
+		if (running || (owner !== undefined && owner !== controllerId)) {
+			throw new Error("A sync is running. Wait for it to finish or cancel it, then try again.");
+		}
 	}
 
 	function readCreds(): StoredCredentials {
@@ -567,7 +580,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 		 *  so this device's files never reach GitHub in plain text on the way. */
 		pullOnly?: boolean;
 	} = {}): Promise<SyncRunResult> {
-		if (running) {
+		const owner = syncOwners.get(deps.dataDirectory);
+		if (running || (owner !== undefined && owner !== controllerId)) {
 			return { status: "busy", message: "Another sync is already running.", changedLocal: false, changedRemote: false, touchesPluginData: false, resolutions: [], warnings: [] };
 		}
 		const state = readState();
@@ -590,6 +604,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		}
 
 		running = true;
+		syncOwners.set(deps.dataDirectory, controllerId);
 		const localCancel = new AbortController();
 		activeCancelController = localCancel;
 		deps.onStateChange?.(buildStatus());
@@ -1062,6 +1077,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			throw error;
 		} finally {
 			running = false;
+			if (syncOwners.get(deps.dataDirectory) === controllerId) syncOwners.delete(deps.dataDirectory);
 			if (activeCancelController === localCancel) activeCancelController = null;
 			// Notify live UI & core plugins (e.g. Flashcards live reload) BEFORE releasing hold.
 			if (changedLocalPaths.length > 0) {
@@ -1158,6 +1174,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		},
 
 		async createAndLinkRepo(nameInput?: string, signal?: AbortSignal) {
+			assertNotSyncing();
 			const creds = readCreds();
 			if (!creds.token) throw new Error("Connect GitHub first.");
 			const gh = clientFor(creds.token);
@@ -1168,6 +1185,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		},
 
 		async linkExistingRepo(fullNameInput: string, signal?: AbortSignal) {
+			assertNotSyncing();
 			const creds = readCreds();
 			if (!creds.token) throw new Error("Connect GitHub first.");
 			const { owner, repo: repoName } = parseRepoFullName(fullNameInput);
@@ -1330,6 +1348,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		},
 
 		async acceptUnencryptedRemote(signal?: AbortSignal) {
+			assertNotSyncing();
 			writeCreds({ encryptionKey: undefined, pendingEncryptionKey: undefined });
 			writeState({ encryptionEnabled: false, encryptionLocked: false, encryptionMismatch: false, lastError: null });
 			return runSyncCore({ signal });
@@ -1346,6 +1365,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		},
 
 		disconnect() {
+			assertNotSyncing();
 			pendingDevice = null;
 			writeCreds({ token: undefined, encryptionKey: undefined, pendingEncryptionKey: undefined });
 			fs.rmSync(baseRoot, { recursive: true, force: true });
