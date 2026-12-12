@@ -22,7 +22,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
 import type { PluginBackendContext } from "learnharness-plugin-api";
-import { activate, beforeQuit, createFileChangeWatch, createLoadedCopies, createSyncController, type LoadedCopies, type PluginHostControl, type PublicSyncStatus } from "../src/backend.ts";
+import { activate, BUILT_IN_CLIENT_ID, beforeQuit, createFileChangeWatch, createLoadedCopies, createSyncController, type LoadedCopies, type PluginHostControl, type PublicSyncStatus } from "../src/backend.ts";
 import { createGitHubClient, type FetchLike } from "../src/github.ts";
 import { createEncryptionMeta, LOAD_ONCE_PATHS, MAX_BLOB_BYTES, SYNC_MANIFEST_PATH } from "../src/merge.ts";
 
@@ -54,6 +54,10 @@ function createFakeGitHubServer() {
 	let beforeRefSwap: (() => Promise<void> | void) | null = null;
 	let beforeRefPatch: (() => Promise<void> | void) | null = null;
 	let afterEmptyRefRead: (() => Promise<void> | void) | null = null;
+	let issuedTokens = 0;
+	let liveRefresh: string | null = null;
+	let refreshCalls = 0;
+	let lastAuth: string | null = null;
 
 	function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
 		return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -110,6 +114,20 @@ function createFakeGitHubServer() {
 				interval: 5,
 			});
 		}
+
+		// Device sign-in and renewal, like one OAuth app with expiring tokens: 8 h tokens, rotating renewal tokens.
+		if (url.pathname === "/login/oauth/access_token" && method === "POST") {
+			if (body?.grant_type === "refresh_token") {
+				refreshCalls++;
+				if (!liveRefresh || body.refresh_token !== liveRefresh) {
+					return json(200, { error: "bad_refresh_token", error_description: "The refresh token passed is incorrect or expired." });
+				}
+			}
+			issuedTokens++;
+			liveRefresh = `ghr_${issuedTokens}`;
+			return json(200, { access_token: `ghu_${issuedTokens}`, token_type: "bearer", scope: "repo", expires_in: 28800, refresh_token: liveRefresh, refresh_token_expires_in: 15897600 });
+		}
+		if (url.hostname === "api.github.com") lastAuth = headers.get("authorization");
 
 		if (rateLimitNextCount > 0) {
 			rateLimitNextCount--;
@@ -302,6 +320,11 @@ function createFakeGitHubServer() {
 		get treeGets() { return treeGets; },
 		resetTreeGets() { treeGets = 0; },
 		get lastDeviceCodeBody() { return lastDeviceCodeBody; },
+		/** Renewals asked for, and the Authorization header of the last API call. */
+		get refreshCalls() { return refreshCalls; },
+		get lastAuth() { return lastAuth; },
+		/** The learner revoked the app, or the renewal token aged out. */
+		revokeRenewal() { liveRefresh = null; },
 		headFiles(owner: string, name: string): Map<string, Buffer> {
 			const repo = repos.get(`${owner}/${name}`)!;
 			const head = repo.refs.get(repo.defaultBranch);
@@ -885,6 +908,99 @@ describe("3-device chaos simulator", () => {
 			dev1.cleanup();
 			dev2.cleanup();
 		}
+	});
+
+	it("offers Sign in with GitHub out of the box, also after upgrade from 0.2.0", async () => {
+		const server = createFakeGitHubServer();
+		const fresh = makeDevice("Fresh", server);
+		const upgraded = makeDevice("Upgraded", server);
+		const savedEnv = process.env.LH_GITHUB_CLIENT_ID;
+		delete process.env.LH_GITHUB_CLIENT_ID;
+		try {
+			assert.match(BUILT_IN_CLIENT_ID, /^Ov23[A-Za-z0-9]+$/, "one OAuth app client ID");
+			assert.equal(fresh.ctrl.getStatus().clientId, BUILT_IN_CLIENT_ID);
+
+			// 0.2.0 saved the empty ID with every state write.
+			fs.writeFileSync(path.join(upgraded.pluginDataDir, "state.json"), JSON.stringify({ clientId: "", autoSync: true }));
+			assert.equal(upgraded.ctrl.getStatus().clientId, BUILT_IN_CLIENT_ID);
+
+			await fresh.ctrl.startDeviceLogin();
+			assert.equal(server.lastDeviceCodeBody?.client_id, BUILT_IN_CLIENT_ID);
+			assert.equal(server.lastDeviceCodeBody?.scope, "repo", "one sign-in can create and sync the private repo");
+		} finally {
+			if (savedEnv === undefined) delete process.env.LH_GITHUB_CLIENT_ID;
+			else process.env.LH_GITHUB_CLIENT_ID = savedEnv;
+			fresh.cleanup();
+			upgraded.cleanup();
+		}
+	});
+
+	describe("sign-in token renewal", () => {
+		const chat = (text: string) => JSON.stringify({ id: "c1", title: "T", messages: [{ id: "m1", role: "user", content: text }] });
+		const signedInDevice = async (server: ReturnType<typeof createFakeGitHubServer>, clock: { at: Date }) => {
+			const dev = makeDevice("Laptop", server, { now: () => clock.at });
+			await dev.ctrl.startDeviceLogin();
+			assert.equal((await dev.ctrl.pollDeviceLogin()).status, "authorized");
+			await dev.ctrl.createAndLinkRepo("learnharness-data");
+			dev.write("chats/c1.json", chat("v1"));
+			assert.equal((await dev.ctrl.sync()).status, "synced");
+			assert.equal(server.lastAuth, "Bearer ghu_1");
+			return dev;
+		};
+		const later = (clock: { at: Date }, hours: number) => { clock.at = new Date(clock.at.getTime() + hours * 3_600_000); };
+
+		it("renews the 8 hour token by itself, once, even when two calls need it at the same time", async () => {
+			const server = createFakeGitHubServer();
+			const clock = { at: new Date("2026-12-12T10:00:00Z") };
+			const dev = await signedInDevice(server, clock);
+			try {
+				later(clock, 8);
+				dev.write("chats/c1.json", chat("v2"));
+				const [, synced] = await Promise.all([dev.ctrl.checkRemoteAhead(), dev.ctrl.sync()]);
+				assert.equal(synced.status, "synced");
+				assert.equal(server.refreshCalls, 1, "one renewal for both calls");
+				assert.equal(server.lastAuth, "Bearer ghu_2");
+				const creds = JSON.parse(fs.readFileSync(path.join(dev.pluginDataDir, "credentials.json"), "utf8"));
+				assert.equal(creds.token, "ghu_2");
+				assert.equal(creds.refreshToken, "ghr_2", "the new renewal token replaces the used one");
+				assert.equal(dev.ctrl.getStatus().tokenInvalid, false);
+			} finally {
+				dev.cleanup();
+			}
+		});
+
+		it("asks to sign in again when GitHub refuses the renewal", async () => {
+			const server = createFakeGitHubServer();
+			const clock = { at: new Date("2026-12-12T10:00:00Z") };
+			const dev = await signedInDevice(server, clock);
+			try {
+				server.revokeRenewal();
+				later(clock, 9);
+				dev.write("chats/c1.json", chat("v2"));
+				await dev.ctrl.sync().catch(() => {});
+				const status = dev.ctrl.getStatus();
+				assert.equal(status.tokenInvalid, true);
+				assert.match(status.lastError ?? "", /sign in again/i);
+			} finally {
+				dev.cleanup();
+			}
+		});
+
+		it("stops renewing after the learner switches to one pasted token", async () => {
+			const server = createFakeGitHubServer();
+			const clock = { at: new Date("2026-12-12T10:00:00Z") };
+			const dev = await signedInDevice(server, clock);
+			try {
+				await dev.ctrl.connectPat("github_pat_pasted");
+				later(clock, 9);
+				dev.write("chats/c1.json", chat("v2"));
+				assert.equal((await dev.ctrl.sync()).status, "synced");
+				assert.equal(server.refreshCalls, 0);
+				assert.equal(server.lastAuth, "Bearer github_pat_pasted");
+			} finally {
+				dev.cleanup();
+			}
+		});
 	});
 
 	// Found by Max Blazhin (pluxury-mp4) in PR #1.

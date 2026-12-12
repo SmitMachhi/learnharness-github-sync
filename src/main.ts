@@ -530,7 +530,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					text: s.busy
 						? "Syncing…"
 						: s.tokenInvalid
-							? "Needs new token"
+							? s.authMethod === "device" ? "Sign in again" : "Needs new token"
 							: s.encryptionLocked
 								? "Locked"
 								: s.encryptionMismatch || s.publicRepoWarning
@@ -687,7 +687,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					onClick: () => {
 						void navigator.clipboard?.writeText(code).catch(() => {});
 						window.open(uri, "_blank", "noopener,noreferrer");
-						setFeedback(`Copied ${code}. Approve access in your browser to finish.`, "ok");
+						setFeedback("Code copied. Paste it on GitHub, then click Authorize.", "ok");
 					},
 				}, { signal: childSignal });
 				ctx.ui.mountButton(cancelSlot, {
@@ -754,7 +754,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					onClick: () => {
 						void navigator.clipboard?.writeText(code).catch(() => {});
 						window.open(uri, "_blank", "noopener,noreferrer");
-						setFeedback(`Copied ${code}. Approve access in your browser. LearnHarness will finish automatically.`, "ok");
+						setFeedback("Code copied. Paste it on GitHub, then click Authorize.", "ok");
 					},
 				}, { signal: childSignal });
 				ctx.ui.mountButton(cancelSlot, {
@@ -787,11 +787,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						}
 					},
 				}, { signal: childSignal });
+				authCard.append(el("p", "lh-sync-muted", "GitHub asks for access to your repositories. Sync only uses one."));
 
 				const patDetails = el("details", "lh-sync-details");
 				patDetails.open = openDetails.pat;
 				patDetails.addEventListener("toggle", () => { openDetails.pat = patDetails.open; });
-				patDetails.append(el("summary", "lh-sync-summary", "Or use a Personal Access Token"));
+				patDetails.append(el("summary", "lh-sync-summary", "Use a token instead"));
 				const patBody = el("div", "lh-sync-details-body");
 				mountPatForm(patBody, false, childSignal);
 				patDetails.append(patBody);
@@ -954,7 +955,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			repoCard.append(el("h4", "lh-sync-h4", "Start syncing"));
 			if (s.tokenInvalid) {
 				const tokenBox = el("div", "lh-sync-card");
-				tokenBox.append(el("h4", "lh-sync-h4", "Replace GitHub token"));
+				tokenBox.append(el("h4", "lh-sync-h4", s.authMethod === "device" ? "Sign in again" : "Replace GitHub token"));
 				mountReplaceTokenBody(tokenBox, s, true, childSignal);
 				repoCard.append(tokenBox);
 			}
@@ -986,7 +987,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 		function renderConnectedCards(s: PublicSyncStatus, root: HTMLElement, childSignal: AbortSignal) {
 			if (s.tokenInvalid) {
 				const tokenCard = el("div", "lh-sync-card");
-				tokenCard.append(el("h4", "lh-sync-h4", "Replace GitHub token"));
+				tokenCard.append(el("h4", "lh-sync-h4", s.authMethod === "device" ? "Sign in again" : "Replace GitHub token"));
 				mountReplaceTokenBody(tokenCard, s, true, childSignal);
 				root.append(tokenCard);
 			}

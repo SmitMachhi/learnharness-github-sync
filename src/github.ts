@@ -42,7 +42,8 @@ export class GitHubApiError extends Error {
 }
 
 export interface GitHubClientConfig {
-	readonly token?: string;
+	/** Fixed, or asked right before each request so one renewed sign-in token is used at once. */
+	readonly token?: string | (() => Promise<string | undefined>);
 	readonly apiBase?: string;
 	readonly oauthBase?: string;
 	readonly fetchImpl?: FetchLike;
@@ -59,10 +60,22 @@ export interface DeviceCodeStart {
 }
 
 export type DevicePollResult =
-	| { readonly status: "authorized"; readonly accessToken: string }
+	| { readonly status: "authorized"; readonly accessToken: string; readonly refreshToken?: string; readonly expiresIn?: number }
 	| { readonly status: "pending"; readonly interval?: number }
 	| { readonly status: "expired" }
 	| { readonly status: "denied" };
+
+export type RenewalResult =
+	| { readonly status: "renewed"; readonly accessToken: string; readonly refreshToken?: string; readonly expiresIn?: number }
+	| { readonly status: "refused" };
+
+/** The renewal token and lifetime GitHub sends when the app's tokens expire. */
+function renewalOf(data: Record<string, unknown>): { refreshToken?: string; expiresIn?: number } {
+	return {
+		...(typeof data.refresh_token === "string" && data.refresh_token ? { refreshToken: data.refresh_token } : {}),
+		...(typeof data.expires_in === "number" && data.expires_in > 0 ? { expiresIn: data.expires_in } : {}),
+	};
+}
 
 export interface GitHubUser {
 	readonly login: string;
@@ -301,10 +314,11 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		endpoint: string,
 		init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
 	): Promise<Response> {
-		if (!config.token) throw new GitHubApiError("unauthorized", "Not connected to GitHub.");
+		const token = typeof config.token === "function" ? await config.token() : config.token;
+		if (!token) throw new GitHubApiError("unauthorized", "Not connected to GitHub.");
 		const headers: Record<string, string> = {
 			Accept: "application/vnd.github+json",
-			Authorization: `Bearer ${config.token}`,
+			Authorization: `Bearer ${token}`,
 			"User-Agent": USER_AGENT,
 			"X-GitHub-Api-Version": "2022-11-28",
 			...init.headers,
@@ -404,7 +418,7 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		}
 		const data = await readJsonSafe(res, "GitHub Device Flow poll");
 		if (typeof data.access_token === "string" && data.access_token) {
-			return { status: "authorized", accessToken: data.access_token };
+			return { status: "authorized", accessToken: data.access_token, ...renewalOf(data) };
 		}
 		if (data.error === "authorization_pending") return { status: "pending" };
 		if (data.error === "slow_down") {
@@ -762,9 +776,32 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		throw new GitHubApiError("unknown", `GitHub refused the branch update: ${failure}`);
 	}
 
+	/** Trades the renewal token for one fresh 8 hour token. Device sign-in needs no client secret for this. */
+	async function renewAccessToken(clientId: string, refreshToken: string, signal?: AbortSignal): Promise<RenewalResult> {
+		let res: Response;
+		try {
+			res = await fetchImpl(`${oauthBase}/login/oauth/access_token`, {
+				method: "POST",
+				headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": USER_AGENT },
+				body: JSON.stringify({ client_id: clientId.trim(), grant_type: "refresh_token", refresh_token: refreshToken }),
+				signal,
+			});
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			throw new GitHubApiError("network", `Could not renew GitHub sign-in: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		const data = await readJsonSafe(res, "GitHub sign-in renewal");
+		if (typeof data.access_token === "string" && data.access_token) {
+			return { status: "renewed", accessToken: data.access_token, ...renewalOf(data) };
+		}
+		if (data.error === "bad_refresh_token" || data.error === "incorrect_client_credentials") return { status: "refused" };
+		throw new GitHubApiError("unknown", String(data.error_description ?? data.error ?? "GitHub sign-in renewal failed."));
+	}
+
 	return {
 		startDeviceFlow,
 		pollDeviceFlow,
+		renewAccessToken,
 		getUser,
 		getRepo,
 		createPrivateRepo,

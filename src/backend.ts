@@ -129,6 +129,11 @@ export interface SyncState {
 
 interface StoredCredentials {
 	token?: string;
+	/** From Sign in with GitHub only: trades for one fresh 8 hour token. GitHub rotates it on each use. */
+	refreshToken?: string;
+	tokenExpiresAt?: string;
+	/** The app the learner signed in through; renewal must name the same one. */
+	signInClientId?: string;
 	/** Base64-encoded 32-byte derived encryption key (0o600 local only; never uploaded). */
 	encryptionKey?: string;
 	/** A new key saved before the push that starts using it, promoted once GitHub has it.
@@ -700,6 +705,9 @@ function scanPortableSecretWarnings(localFiles: ReadonlyMap<string, Buffer>): st
 	return scanSecretWarnings(portableForScan);
 }
 
+/** The plugin's own GitHub OAuth app, so Sign in with GitHub works with no setup. A client ID is public. */
+export const BUILT_IN_CLIENT_ID = "Ov23li9eNoTGvzk4a8ty";
+
 /** GitHub App client IDs start with "Iv" and omit OAuth scopes so single-repo installation permissions apply. */
 function deviceFlowScopeForClientId(clientId: string): string | undefined {
 	return /^Iv/i.test(clientId.trim()) ? undefined : "repo";
@@ -750,7 +758,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 	function defaultState(): SyncState {
 		return {
 			deviceName: deps.deviceName ?? defaultDeviceName(),
-			clientId: process.env.LH_GITHUB_CLIENT_ID ?? "",
+			clientId: process.env.LH_GITHUB_CLIENT_ID?.trim() || BUILT_IN_CLIENT_ID,
 			autoSync: true,
 			pollIntervalSec: DEFAULT_POLL_SEC,
 			repo: null,
@@ -777,7 +785,10 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 	function readState(): SyncState {
 		const saved = readJsonOrNull<Partial<SyncState>>(stateFile);
-		const merged = { ...defaultState(), ...(saved ?? {}) };
+		const defaults = defaultState();
+		const merged = { ...defaults, ...(saved ?? {}) };
+		// 0.2.0 saved its empty client ID: fall back to the built-in one, so Sign in with GitHub shows.
+		if (!merged.clientId?.trim()) merged.clientId = defaults.clientId;
 		if (saved?.hadPlaintextCommits === undefined && !merged.encryptionEnabled && (merged.remoteHeadSha !== null || merged.remoteAhead)) {
 			merged.hadPlaintextCommits = true;
 		}
@@ -806,19 +817,65 @@ export function createSyncController(deps: SyncControllerDeps) {
 	function writeCreds(patch: Partial<StoredCredentials>): void {
 		const next = { ...readCreds(), ...patch };
 		if (next.token === undefined) delete next.token;
+		if (next.refreshToken === undefined) delete next.refreshToken;
+		if (next.tokenExpiresAt === undefined) delete next.tokenExpiresAt;
+		if (next.signInClientId === undefined) delete next.signInClientId;
 		if (next.encryptionKey === undefined) delete next.encryptionKey;
 		if (next.pendingEncryptionKey === undefined) delete next.pendingEncryptionKey;
 		if (next.firstUploadEncryption === undefined) delete next.firstUploadEncryption;
 		atomicWriteFile(credFile, `${JSON.stringify(next, null, "\t")}\n`, 0o600);
 	}
 
-	function clientFor(token?: string) {
+	function clientFor(token?: string | (() => Promise<string | undefined>)) {
 		return createGitHubClient({
 			token,
 			apiBase: deps.apiBase,
 			oauthBase: deps.oauthBase,
 			fetchImpl: deps.fetchImpl,
 		});
+	}
+
+	/** Each request asks for the token, so one that ran out gets renewed first. */
+	function signedInClient() {
+		return clientFor(currentToken);
+	}
+
+	const RENEW_BEFORE_MS = 10 * 60_000;
+	let renewing: Promise<string | undefined> | null = null;
+
+	/** The saved token, renewed first when it runs out within 10 minutes. Calls that need it at the
+	 *  same time share one renewal, since GitHub accepts each renewal token only once. */
+	async function currentToken(): Promise<string | undefined> {
+		const creds = readCreds();
+		if (!creds.token || !creds.refreshToken || !creds.tokenExpiresAt || !creds.signInClientId) return creds.token;
+		if (Date.parse(creds.tokenExpiresAt) - now().getTime() > RENEW_BEFORE_MS) return creds.token;
+		renewing ??= renewSignIn(creds).finally(() => { renewing = null; });
+		return renewing;
+	}
+
+	async function renewSignIn(creds: StoredCredentials): Promise<string | undefined> {
+		let renewed: Awaited<ReturnType<ReturnType<typeof clientFor>["renewAccessToken"]>>;
+		try {
+			// No signal: one renewal serves every waiting call, so one cancelled call must not stop it.
+			renewed = await clientFor().renewAccessToken(creds.signInClientId!, creds.refreshToken!);
+		} catch {
+			// Offline or GitHub down: try the old token. GitHub answers 401 if it ran out.
+			return creds.token;
+		}
+		// Signed out or switched to one pasted token while this ran: keep what the learner chose.
+		if (readCreds().refreshToken !== creds.refreshToken) return readCreds().token;
+		if (renewed.status === "refused") {
+			throw new GitHubApiError("unauthorized", "Your GitHub sign-in ran out. Click Sign in with GitHub to sign in again.");
+		}
+		writeCreds({ token: renewed.accessToken, ...signInRenewal(renewed, creds.signInClientId!) });
+		return renewed.accessToken;
+	}
+
+	/** What renewal needs later, or nothing when the app's tokens never expire. */
+	function signInRenewal(got: { refreshToken?: string; expiresIn?: number }, clientId: string): Partial<StoredCredentials> {
+		return got.refreshToken && got.expiresIn
+			? { refreshToken: got.refreshToken, tokenExpiresAt: new Date(now().getTime() + got.expiresIn * 1000).toISOString(), signInClientId: clientId }
+			: { refreshToken: undefined, tokenExpiresAt: undefined, signInClientId: undefined };
 	}
 
 	/** What gets saved so a first sync that stops still finds the encryption the learner chose. */
@@ -1286,7 +1343,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		const signals = [localCancel.signal, ...(hold ? [hold.signal] : []), ...(options.signal ? [options.signal] : [])];
 		const signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 
-		const gh = clientFor(creds.token);
+		const gh = signedInClient();
 		let changedLocalPaths: string[] = [];
 		let remoteCommitted = false;
 		let deferredLocal = false;
@@ -1979,7 +2036,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		if (!creds.token || !before.repo || running || before.encryptionLocked || before.encryptionMismatch || before.publicRepoWarning || before.tokenInvalid) {
 			return { ahead: before.remoteAhead };
 		}
-		const gh = clientFor(creds.token);
+		const gh = signedInClient();
 		try {
 			const head = await gh.checkRefHead(before.repo.owner, before.repo.repo, before.repo.branch, before.remoteEtag ?? undefined, signal);
 			if (head.status === "unchanged") return { ahead: readState().remoteAhead };
@@ -2074,7 +2131,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 				if (polled.status === "authorized") {
 					const authed = clientFor(polled.accessToken);
 					const user = await authed.getUser(signal);
-					writeCreds({ token: polled.accessToken });
+					writeCreds({ token: polled.accessToken, ...signInRenewal(polled, currentDevice.clientId) });
 					pendingDevice = null;
 					writeState({ userLogin: user.login, authMethod: "device", tokenInvalid: false, lastError: null });
 					return { status: "authorized" as const, userLogin: user.login };
@@ -2093,7 +2150,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			if (!token || /\s/.test(token)) throw new Error("Enter a valid GitHub personal access token.");
 			const gh = clientFor(token);
 			const user = await gh.getUser(signal);
-			writeCreds({ token });
+			writeCreds({ token, refreshToken: undefined, tokenExpiresAt: undefined, signInClientId: undefined });
 			pendingDevice = null;
 			writeState({ userLogin: user.login, authMethod: "pat", tokenInvalid: false, lastError: null });
 			return { userLogin: user.login };
@@ -2103,7 +2160,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			assertNotSyncing();
 			const creds = readCreds();
 			if (!creds.token) throw new Error("Connect GitHub first.");
-			const gh = clientFor(creds.token);
+			const gh = signedInClient();
 			const created = await gh.createPrivateRepo(nameInput?.trim() || "learnharness-data", signal).catch((err) => {
 				if (err instanceof GitHubApiError && err.kind === "unauthorized") writeState({ tokenInvalid: true, lastError: err.message });
 				if (err instanceof GitHubApiError && err.status === 403 && err.kind !== "rate-limited") {
@@ -2133,7 +2190,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			const creds = readCreds();
 			if (!creds.token) throw new Error("Connect GitHub first.");
 			const { owner, repo: repoName } = parseRepoFullName(fullNameInput);
-			const gh = clientFor(creds.token);
+			const gh = signedInClient();
 			let info;
 			let head: RefHeadCheck;
 			try {
@@ -2203,7 +2260,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			try {
 				if (input.enabled) {
 					const pass = input.passphrase ?? "";
-					const gh = clientFor(creds.token);
+					const gh = signedInClient();
 					const head = await gh.checkRefHead(state.repo.owner, state.repo.repo, state.repo.branch, undefined, opSignal);
 					const manifest = await remoteManifestAt(gh, state.repo, head, opSignal);
 					if (manifest?.encryption?.enabled) {
@@ -2273,7 +2330,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			const state = readState();
 			const creds = readCreds();
 			if (!creds.token || !state.repo) throw new Error("Connect GitHub and link repository first.");
-			const gh = clientFor(creds.token);
+			const gh = signedInClient();
 			const head = await gh.checkRefHead(state.repo.owner, state.repo.repo, state.repo.branch, undefined, signal).catch((err) => {
 				if (err instanceof GitHubApiError && err.kind === "unauthorized") writeState({ tokenInvalid: true, lastError: err.message });
 				throw err;
@@ -2302,7 +2359,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			const state = readState();
 			const creds = readCreds();
 			if (!creds.token || !state.userLogin || state.repo) return { discovered: false };
-			const gh = clientFor(creds.token);
+			const gh = signedInClient();
 			try {
 				const info = await gh.getRepo(state.userLogin, "learnharness-data", signal);
 				writeState({ suggestedRepo: info.fullName });
@@ -2323,7 +2380,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			const state = readState();
 			const creds = readCreds();
 			if (!creds.token || !state.userLogin || state.repo) return { discovered: false };
-			const gh = clientFor(creds.token);
+			const gh = signedInClient();
 			try {
 				await gh.getRepo(state.userLogin, "learnharness-data", signal);
 			} catch {
@@ -2363,7 +2420,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 			const state = readState();
 			const creds = readCreds();
 			if (!creds.token || !state.repo) throw new Error("Connect GitHub and link repository first.");
-			const gh = clientFor(creds.token);
+			const gh = signedInClient();
 			const info = await gh.getRepo(state.repo.owner, state.repo.repo, signal).catch((err) => {
 				if (err instanceof GitHubApiError && err.kind === "unauthorized") writeState({ tokenInvalid: true, lastError: err.message });
 				throw err;
@@ -2390,7 +2447,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 		disconnect() {
 			assertNotSyncing();
 			pendingDevice = null;
-			writeCreds({ token: undefined, encryptionKey: undefined, pendingEncryptionKey: undefined, firstUploadEncryption: undefined });
+			writeCreds({ token: undefined, refreshToken: undefined, tokenExpiresAt: undefined, signInClientId: undefined, encryptionKey: undefined, pendingEncryptionKey: undefined, firstUploadEncryption: undefined });
 			sweepCredentialTemps(deps.dataDirectory);
 			fs.rmSync(baseRoot, { recursive: true, force: true });
 			if (copies) {
