@@ -233,7 +233,7 @@ function classifyError(status: number, bodyText: string, headers: Headers): GitH
 	const detail = apiMsg || bodyText.slice(0, 200) || `HTTP ${status}`;
 
 	if (status === 401) {
-		return new GitHubApiError("unauthorized", "GitHub token was rejected or revoked. Reconnect GitHub in Settings.", status);
+		return new GitHubApiError("unauthorized", "GitHub rejected your sign-in. Open Settings → GitHub Sync to sign in again or replace your token.", status);
 	}
 	if (status === 409 && /empty/i.test(detail)) {
 		return new GitHubApiError("empty-repo", "GitHub repository is empty.", status);

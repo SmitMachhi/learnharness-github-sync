@@ -606,7 +606,8 @@ describe("Settings UI for C27: replace expired or revoked token without Disconne
 		await ui.button("Sync now")!.click();
 
 		assert.match(ui.allText(), /Connected as @alice/);
-		assert.match(ui.allText(), /rejected or revoked/);
+		// Points to the screen that holds the fix, not to one button that does not exist.
+		assert.match(ui.allText(), /GitHub rejected your sign-in\. Open Settings → GitHub Sync/);
 		assert.equal(ui.texts("lh-sync-badge")[0], "Needs new token");
 		assert.equal(ui.sidebarLabel(), "Sync needs attention");
 		assert.ok(ui.button("Sync now"), "connected cards still render");
