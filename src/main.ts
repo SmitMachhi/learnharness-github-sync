@@ -162,17 +162,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			if (dialogSignal.aborted) { resolve("cancel"); return; }
 			const hostHooks = Boolean(status?.hostHooksAvailable);
 			const hasDraft = opts.draftText.trim().length > 0;
-			const bodyText = hostHooks
-				? (opts.remoteAheadOnly
-					? "Another device pushed updates to GitHub. Sync now to load any newer messages in place (your typed draft stays intact), or send anyway."
-					: `This tab shows ${opts.localCount} messages, while your synced copy has ${opts.diskCount}. Load the latest messages in place (your typed draft stays intact), or send anyway onto the latest messages.`)
-				: (opts.remoteAheadOnly
-					? (hasDraft
-						? "Another device pushed updates to GitHub. Syncing reloads this window; your draft gets copied so you can paste it after reload, or send anyway."
-						: "Another device pushed updates to GitHub. Syncing reloads this window to show newer messages, or send anyway.")
-					: (hasDraft
-						? `This tab shows ${opts.localCount} messages, while your synced copy has ${opts.diskCount}. Reloading shows the latest messages; your draft gets copied so you can paste it after reload, or send anyway onto the latest messages.`
-						: `This tab shows ${opts.localCount} messages, while your synced copy has ${opts.diskCount}. Reloading shows the latest messages, or send anyway onto the latest messages.`));
+			// What Load latest will do. Only the draft line differs between hosts.
+			const loadNote = hostHooks
+				? (hasDraft ? "Your draft will stay in the box." : "")
+				: hasDraft
+					? "This window will reload. Your draft will be copied, so you can paste it back."
+					: "This window will reload.";
 			let settled = false;
 			const finish = (choice: "refresh" | "send" | "cancel") => {
 				if (settled) return;
@@ -182,14 +177,21 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			};
 			const handle = ctx.ui.openDialog(
 				{
-					title: opts.remoteAheadOnly ? "Updates available on GitHub" : "Session updated on another device",
+					title: opts.remoteAheadOnly ? "Newer changes on GitHub" : "This lesson changed on another computer",
 					onClose: () => finish("cancel"),
 					content(container, signal) {
 						const wrap = el("div", "lh-sync-dialog");
-						wrap.append(
-							el("h3", "lh-sync-h3", opts.remoteAheadOnly ? "Newer changes are waiting on GitHub" : "This lesson has newer messages"),
-							el("p", "lh-sync-muted", bodyText),
-						);
+						if (!opts.remoteAheadOnly) {
+							const compare = el("div", "lh-sync-compare");
+							const here = el("span");
+							here.append(icon("monitor"), `This window: ${opts.localCount} messages`);
+							const synced = el("span");
+							synced.append(icon("cloud"), `Synced copy: ${opts.diskCount} messages`);
+							compare.append(here, synced);
+							wrap.append(compare);
+						}
+						if (loadNote) wrap.append(el("p", "lh-sync-muted", loadNote));
+						if (!opts.remoteAheadOnly) wrap.append(el("p", "lh-sync-muted", "Send anyway will add your message after the newer ones."));
 						const row = el("div", "lh-sync-row");
 						const refreshSlot = el("div");
 						const sendSlot = el("div");
@@ -199,7 +201,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						let copying = false;
 						let errEl: HTMLElement | null = null;
 						const showCopyError = () => {
-							const msg = "Could not copy your draft. Copy your draft first, then reload or send anyway.";
+							const msg = "Couldn't copy your draft. Copy it yourself first, then try again.";
 							if (!errEl) {
 								errEl = el("p", "lh-sync-err", msg);
 								wrap.append(errEl);
@@ -208,7 +210,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 							}
 						};
 						ctx.ui.mountButton(refreshSlot, {
-							label: opts.remoteAheadOnly ? "Sync & load latest" : "Load latest messages",
+							label: "Load latest",
 							variant: "default",
 							onClick: async () => {
 								if (copying) return;
@@ -229,7 +231,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 							},
 						}, { signal });
 						ctx.ui.mountButton(sendSlot, {
-							label: opts.remoteAheadOnly ? "Send anyway" : "Send anyway onto latest",
+							label: "Send anyway",
 							variant: "outline",
 							onClick: () => finish("send"),
 						}, { signal });
@@ -312,8 +314,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 								"p",
 								"lh-sync-muted",
 								result.touchesPluginData
-									? `Reload this window to show updated chats and graph. ${RESTART_NOTE}`
-									: "Reload this window to show updated chats and graph.",
+									? `Updated chats and graph will show after you reload this window. ${RESTART_NOTE}`
+									: "Updated chats and graph will show after you reload this window.",
 							),
 						);
 					}
@@ -619,7 +621,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					el(
 						"p",
 						"lh-sync-muted",
-						"Synced updates are on disk. Reload this window to show the latest chats and graph.",
+						"The latest chats and graph will show after you reload this window.",
 					),
 				);
 				const reloadSlot = el("div");

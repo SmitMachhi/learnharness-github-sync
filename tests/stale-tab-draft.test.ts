@@ -219,6 +219,8 @@ class FakeElement {
 	className = "";
 	textContent = "";
 	children: Array<FakeElement | string> = [];
+	innerHTML = "";
+	setAttribute() {}
 	append(...nodes: Array<FakeElement | string>) {
 		this.children.push(...nodes);
 	}
@@ -389,12 +391,12 @@ describe("stale-tab dialog copy and reload behavior", () => {
 				await untilDialogOrDone(dialogs, pending);
 				assert.equal(dialogs.length, 1);
 				const text = dialogs[0]!.container.text();
-				assert.doesNotMatch(text, /in place|stays intact/i);
+				assert.doesNotMatch(text, /stay in the box/i);
 				assert.match(text, /copied/i);
 				assert.match(text, /paste/i);
 				assert.match(text, /reload/i);
 
-				const btn = dialogs[0]!.buttons.find((b) => b.label === "Sync & load latest");
+				const btn = dialogs[0]!.buttons.find((b) => b.label === "Load latest");
 				assert.ok(btn);
 				await btn.onClick();
 				assert.equal(await pending, null);
@@ -417,12 +419,12 @@ describe("stale-tab dialog copy and reload behavior", () => {
 				await untilDialogOrDone(dialogs, pending);
 				assert.equal(dialogs.length, 1);
 				const text = dialogs[0]!.container.text();
-				assert.doesNotMatch(text, /in place|stays intact/i);
+				assert.doesNotMatch(text, /stay in the box/i);
 				assert.match(text, /copied/i);
 				assert.match(text, /paste/i);
 				assert.match(text, /reload/i);
 
-				const btn = dialogs[0]!.buttons.find((b) => b.label === "Load latest messages");
+				const btn = dialogs[0]!.buttons.find((b) => b.label === "Load latest");
 				assert.ok(btn);
 				await btn.onClick();
 				assert.equal(await pending, null);
@@ -444,9 +446,9 @@ describe("stale-tab dialog copy and reload behavior", () => {
 				await untilDialogOrDone(dialogs, pending);
 				assert.equal(dialogs.length, 1);
 				const text = dialogs[0]!.container.text();
-				assert.doesNotMatch(text, /draft|copied|paste|stays intact/i);
+				assert.doesNotMatch(text, /draft|copied|paste|stay in the box/i);
 
-				const btn = dialogs[0]!.buttons.find((b) => b.label === "Sync & load latest");
+				const btn = dialogs[0]!.buttons.find((b) => b.label === "Load latest");
 				assert.ok(btn);
 				await btn.onClick();
 				assert.equal(await pending, null);
@@ -459,9 +461,9 @@ describe("stale-tab dialog copy and reload behavior", () => {
 				await untilDialogOrDone(dialogs, pending);
 				assert.equal(dialogs.length, 1);
 				const text = dialogs[0]!.container.text();
-				assert.doesNotMatch(text, /draft|copied|paste|stays intact/i);
+				assert.doesNotMatch(text, /draft|copied|paste|stay in the box/i);
 
-				const btn = dialogs[0]!.buttons.find((b) => b.label === "Load latest messages");
+				const btn = dialogs[0]!.buttons.find((b) => b.label === "Load latest");
 				assert.ok(btn);
 				await btn.onClick();
 				assert.equal(await pending, null);
@@ -488,7 +490,7 @@ describe("stale-tab dialog copy and reload behavior", () => {
 					await untilDialogOrDone(dialogs, pending);
 					assert.equal(dialogs.length, 1);
 
-					const reloadBtn = dialogs[0]!.buttons.find((b) => b.label === "Sync & load latest");
+					const reloadBtn = dialogs[0]!.buttons.find((b) => b.label === "Load latest");
 					assert.ok(reloadBtn);
 					await reloadBtn.onClick();
 					assert.equal(dialogs[0]!.disposed, false);
@@ -506,7 +508,7 @@ describe("stale-tab dialog copy and reload behavior", () => {
 				const context = { sessionId: "chat_q4", sessionKind: "teaching", messages: [M1, M2], signal: new AbortController().signal, onAccepted() {} };
 				const pending = Promise.resolve(interceptor.intercept(draftSubmission(draft), context));
 				await untilDialogOrDone(dialogs, pending);
-				const reloadBtn = dialogs[0]!.buttons.find((b) => b.label === "Sync & load latest");
+				const reloadBtn = dialogs[0]!.buttons.find((b) => b.label === "Load latest");
 				assert.ok(reloadBtn);
 				await reloadBtn.onClick();
 				assert.deepEqual(events, []);
@@ -531,10 +533,10 @@ describe("stale-tab dialog copy and reload behavior", () => {
 				const pending = Promise.resolve(interceptor.intercept(draftSubmission("my host draft"), context));
 				await untilDialogOrDone(dialogs, pending);
 				assert.equal(dialogs.length, 1);
-				assert.match(dialogs[0]!.container.text(), /in place/);
-				assert.match(dialogs[0]!.container.text(), /stays intact/);
+				assert.match(dialogs[0]!.container.text(), /draft will stay in the box/);
+				assert.doesNotMatch(dialogs[0]!.container.text(), /reload/i);
 
-				const btn = dialogs[0]!.buttons.find((b) => b.label === "Sync & load latest");
+				const btn = dialogs[0]!.buttons.find((b) => b.label === "Load latest");
 				assert.ok(btn);
 				await btn.onClick();
 				assert.equal(await pending, null);
