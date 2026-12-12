@@ -26,6 +26,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 export const SYNC_MANIFEST_PATH = "sync-manifest.json";
 export const SYNC_MANIFEST_KIND = "learnharness-sync";
 export const CURRENT_MANIFEST_VERSION = 1;
+export const SUPPORTED_DATA_FORMATS: FormatVersions = { chat: 2, graph: 1, settings: 1 };
 export const MAX_BLOB_BYTES = 45 * 1024 * 1024;
 
 export interface FormatVersions {
@@ -91,11 +92,13 @@ export interface SyncPlan {
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** One row per message the app has extracted into the graph, keyed by chat id. */
+const COVERAGE_LEDGER = "graph/coverage.jsonl";
 const GRAPH_LEDGERS = new Set([
 	"graph/nodes.jsonl",
 	"graph/chains.jsonl",
 	"graph/sessions.jsonl",
-	"graph/coverage.jsonl",
+	COVERAGE_LEDGER,
 ]);
 const GRAPH_JSON_FILES = new Set([
 	"graph/sources.json",
@@ -123,10 +126,11 @@ export function normalizeRelPath(raw: string): string | null {
 	return parts.join("/");
 }
 
-/** Strict allowlist of safe LearnHarness learning-data paths. */
+/** Strict allowlist of safe LearnHarness learning-data paths. A path spelled any other way than
+ *  its normalized form (a backslash, for one) is refused, so no caller can write the raw spelling. */
 export function isAllowedSyncPath(raw: string): boolean {
 	const rel = normalizeRelPath(raw);
-	if (!rel) return false;
+	if (!rel || rel !== raw) return false;
 	if (rel === "settings.json") return true;
 	if (GRAPH_LEDGERS.has(rel) || GRAPH_JSON_FILES.has(rel) || CORE_PLUGIN_SETTINGS.has(rel)) return true;
 	if (rel === "core-plugin-data/flashcards/flashcards.json") return true;
@@ -154,6 +158,20 @@ export function isAllowedSyncPath(raw: string): boolean {
 		return UUID_RE.test(parts[3]!.slice(0, -3));
 	}
 	return false;
+}
+
+/** Folders that hold allowed files, one level at a time. Prompt folders nest to any depth and are checked apart. */
+const SYNCED_DIRS = new Set(["chats", "jobs", "themes", "core-plugin-data/flashcards/sources"]);
+for (const file of [...GRAPH_LEDGERS, ...GRAPH_JSON_FILES, ...CORE_PLUGIN_SETTINGS, "core-plugin-data/flashcards/flashcards.json"]) {
+	const parts = file.split("/");
+	for (let i = 1; i < parts.length; i++) SYNCED_DIRS.add(parts.slice(0, i).join("/"));
+}
+
+/** True when an allowed path can sit at or below `rel`, so a link there would hide synced files. */
+export function canHoldSyncedFiles(rel: string): boolean {
+	if (isAllowedSyncPath(rel) || SYNCED_DIRS.has(rel)) return true;
+	const parts = rel.split("/");
+	return parts[0] === "prompts" && parts.every((seg) => /^[A-Za-z0-9._-]+$/.test(seg));
 }
 
 export function isPluginDataPath(rel: string): boolean {
@@ -265,6 +283,72 @@ export function assertCompatibleManifest(manifest: SyncManifest, localFormats: F
 		throw new Error(
 			`Remote data was written by a newer LearnHarness format (chat v${manifest.formats.chat}, graph v${manifest.formats.graph}, settings v${manifest.formats.settings}). Update LearnHarness on this computer before syncing.`,
 		);
+	}
+}
+
+function readJsonVersion(buf: Buffer | undefined): number | null {
+	if (!buf) return null;
+	try {
+		const parsed = JSON.parse(buf.toString("utf8")) as { version?: unknown };
+		return typeof parsed.version === "number" && Number.isInteger(parsed.version) && parsed.version >= 1
+			? parsed.version
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+/** Read actual schema format versions stamped inside data files, floored at baseFormats. */
+export function detectDataFormats(
+	files: ReadonlyMap<string, Buffer>,
+	baseFormats: FormatVersions = SUPPORTED_DATA_FORMATS,
+): FormatVersions {
+	let { chat, graph, settings } = baseFormats;
+	for (const [rel, buf] of files) {
+		if (isChatPath(rel)) {
+			const v = readJsonVersion(buf);
+			if (v !== null && v > chat) chat = v;
+		} else if (rel === "graph/format.json") {
+			const v = readJsonVersion(buf);
+			if (v !== null && v > graph) graph = v;
+		} else if (rel === "settings.json") {
+			const v = readJsonVersion(buf);
+			if (v !== null && v > settings) settings = v;
+		}
+	}
+	return { chat, graph, settings };
+}
+
+/** Refuse remote data files stamped newer than localFormats or plugin-known schemas. */
+export function assertCompatibleData(files: ReadonlyMap<string, Buffer>, localFormats: FormatVersions): void {
+	for (const [rel, buf] of files) {
+		const v = readJsonVersion(buf);
+		if (v === null) continue;
+		if (isChatPath(rel) && v > localFormats.chat) {
+			throw new Error(
+				`Remote data uses newer LearnHarness format (chat v${v}). Update LearnHarness on this computer before syncing.`,
+			);
+		}
+		if (rel === "graph/format.json" && v > localFormats.graph) {
+			throw new Error(
+				`Remote data uses newer LearnHarness format (graph v${v}). Update LearnHarness on this computer before syncing.`,
+			);
+		}
+		if (rel === "settings.json" && v > localFormats.settings) {
+			throw new Error(
+				`Remote data uses newer LearnHarness format (settings v${v}). Update LearnHarness on this computer before syncing.`,
+			);
+		}
+		if (rel === "core-plugin-data/flashcards/flashcards.json" && v > 1) {
+			throw new Error(
+				`Remote flashcards.json uses format v${v}, but this build supports up to v1. Update LearnHarness on this computer before syncing.`,
+			);
+		}
+		if (rel === "graph/source-organization.json" && v > 1) {
+			throw new Error(
+				`Remote graph/source-organization.json uses format v${v}, but this build supports up to v1. Update LearnHarness on this computer before syncing.`,
+			);
+		}
 	}
 }
 
@@ -459,6 +543,7 @@ function mergeRecord3Way(
 	base: Record<string, unknown>,
 	local: Record<string, unknown>,
 	remote: Record<string, unknown>,
+	preferLocal = false,
 ): Record<string, unknown> {
 	const keys = new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)]);
 	const out: Record<string, unknown> = {};
@@ -473,7 +558,10 @@ function mergeRecord3Way(
 		} else if (rbSame) {
 			if (l !== undefined) out[key] = structuredClone(l);
 		} else if (isObject(l) && isObject(r)) {
-			out[key] = mergeRecord3Way(isObject(b) ? b : {}, l, r);
+			out[key] = mergeRecord3Way(isObject(b) ? b : {}, l, r, preferLocal);
+		} else if (preferLocal) {
+			if (l !== undefined) out[key] = structuredClone(l);
+			else if (r !== undefined) out[key] = structuredClone(r);
 		} else if (r !== undefined) {
 			out[key] = structuredClone(r);
 		} else if (l !== undefined) {
@@ -493,6 +581,13 @@ export function mergeSettingsJson(
 	const baseObj = baseRaw ? (JSON.parse(baseRaw) as Record<string, unknown>) : {};
 	const localObj = localRaw ? (JSON.parse(localRaw) as Record<string, unknown>) : {};
 	const remoteObj = remoteRaw ? (JSON.parse(remoteRaw) as Record<string, unknown>) : {};
+	const lVer = typeof localObj.version === "number" ? localObj.version : 1;
+	const rVer = typeof remoteObj.version === "number" ? remoteObj.version : 1;
+	if (lVer > SUPPORTED_DATA_FORMATS.settings || rVer > SUPPORTED_DATA_FORMATS.settings) {
+		throw new Error(
+			`settings.json uses format v${Math.max(lVer, rVer)}, but this build supports up to v${SUPPORTED_DATA_FORMATS.settings}. Update LearnHarness on this computer before syncing.`,
+		);
+	}
 
 	const mergedPortable = mergeRecord3Way(
 		extractPortableSettings(baseObj),
@@ -538,29 +633,49 @@ function nodeLineId(line: string): string | null {
 /**
  * Deletion-safe 3-way line-set merge for graph/*.jsonl:
  * - A line present in base that either local or remote deleted stays deleted.
+ * - A node id present in base whose lines were all removed on either side stays deleted
+ *   even if the other side appended new link lines for that node id.
  * - Any line absent from base that either side added survives (deduped).
  * - If remote replaced a base node create-line (same id), insert the replacement
  *   at the original position so first-line node identity ordering is preserved.
  */
 export function mergeGraphLedger(baseRaw: string | null, localRaw: string, remoteRaw: string): string {
-	const baseSet = new Set(baseRaw ? splitLedgerLines(baseRaw) : []);
+	const baseLines = baseRaw ? splitLedgerLines(baseRaw) : [];
+	const baseSet = new Set(baseLines);
 	const localLines = splitLedgerLines(localRaw);
 	const remoteLines = splitLedgerLines(remoteRaw);
 	const remoteSet = new Set(remoteLines);
 
-	// Map node ID -> remote newly added create-line for in-place replacement of deleted base create-lines.
+	const idsOf = (lines: readonly string[]) => {
+		const ids = new Set<string>();
+		for (const line of lines) {
+			const id = nodeLineId(line);
+			if (id) ids.add(id);
+		}
+		return ids;
+	};
+	const baseIds = idsOf(baseLines);
+	const localIds = idsOf(localLines);
+	const remoteIds = idsOf(remoteLines);
+	const deletedNodeIds = new Set<string>();
+	for (const id of baseIds) {
+		if (!localIds.has(id) || !remoteIds.has(id)) deletedNodeIds.add(id);
+	}
+
+	// Map node ID -> remote newly added create-line for in-place replacement of modified base create-lines.
 	const remoteAddedById = new Map<string, string>();
 	for (const line of remoteLines) {
 		if (baseSet.has(line)) continue;
 		const id = nodeLineId(line);
-		if (id && !remoteAddedById.has(id)) remoteAddedById.set(id, line);
+		if (id && !deletedNodeIds.has(id) && !remoteAddedById.has(id)) remoteAddedById.set(id, line);
 	}
 
 	const merged: string[] = [];
 	const seen = new Set<string>();
 	for (const line of localLines) {
+		const id = nodeLineId(line);
+		if (id && deletedNodeIds.has(id)) continue;
 		if (baseSet.has(line) && !remoteSet.has(line)) {
-			const id = nodeLineId(line);
 			const replacement = id ? remoteAddedById.get(id) : undefined;
 			if (replacement && !seen.has(replacement)) {
 				seen.add(replacement);
@@ -575,6 +690,8 @@ export function mergeGraphLedger(baseRaw: string | null, localRaw: string, remot
 	}
 	for (const line of remoteLines) {
 		if (baseSet.has(line)) continue; // already kept if local kept it, or deleted by local
+		const id = nodeLineId(line);
+		if (id && deletedNodeIds.has(id)) continue;
 		if (!seen.has(line)) {
 			seen.add(line);
 			merged.push(line);
@@ -840,6 +957,13 @@ export function mergeChatRecords(
 	const base = baseRaw ? (JSON.parse(baseRaw) as MinimalChat) : null;
 	const local = JSON.parse(localRaw) as MinimalChat;
 	const remote = JSON.parse(remoteRaw) as MinimalChat;
+	const lVer = typeof local.version === "number" ? local.version : 1;
+	const rVer = typeof remote.version === "number" ? remote.version : 1;
+	if (lVer > SUPPORTED_DATA_FORMATS.chat || rVer > SUPPORTED_DATA_FORMATS.chat) {
+		throw new Error(
+			`Chat record uses format v${Math.max(lVer, rVer)}, but this build supports up to v${SUPPORTED_DATA_FORMATS.chat}. Update LearnHarness on this computer before syncing.`,
+		);
+	}
 	const localMsgs = Array.isArray(local.messages) ? local.messages : [];
 	const remoteMsgs = Array.isArray(remote.messages) ? remote.messages : [];
 
@@ -928,7 +1052,7 @@ function mergeCues3Way(
 			if (stableJson(l) === stableJson(r)) out.push(structuredClone(r));
 			else if (b && stableJson(l) === stableJson(b)) out.push(structuredClone(r));
 			else if (b && stableJson(r) === stableJson(b)) out.push(structuredClone(l));
-			else out.push(structuredClone(preferLocal ? l : r));
+			else out.push(mergeRecord3Way((b ?? {}) as Record<string, unknown>, l, r, preferLocal) as { id: string; [key: string]: unknown });
 		} else if (l && !r) {
 			if (!b || stableJson(l) !== stableJson(b)) out.push(structuredClone(l));
 		} else if (r && !l) {
@@ -1017,9 +1141,25 @@ export function mergeFlashcardsJson(
 				const lVer = typeof l.version === "number" ? l.version : 0;
 				const rVer = typeof r.version === "number" ? r.version : 0;
 				const preferLocal = lVer > rVer;
-				const winner = structuredClone(preferLocal ? l : r);
+				const propMeta = (p: Record<string, unknown> | undefined) => {
+					const copy = structuredClone(p ?? {});
+					delete copy.cues;
+					delete copy.schedule;
+					delete copy.version;
+					return copy;
+				};
+				const winner = mergeRecord3Way(propMeta(b), propMeta(l), propMeta(r), preferLocal) as FlashcardsState["propositions"][string];
 				if (Array.isArray(l.cues) || Array.isArray(r.cues)) {
 					winner.cues = mergeCues3Way(b?.cues ?? [], l.cues ?? [], r.cues ?? [], preferLocal);
+				}
+				if (b?.schedule !== undefined && stableJson(l.schedule) === stableJson(b.schedule) && r.schedule !== undefined) {
+					winner.schedule = structuredClone(r.schedule);
+				} else if (b?.schedule !== undefined && stableJson(r.schedule) === stableJson(b.schedule) && l.schedule !== undefined) {
+					winner.schedule = structuredClone(l.schedule);
+				} else if (preferLocal ? l.schedule !== undefined : r.schedule !== undefined) {
+					winner.schedule = structuredClone(preferLocal ? l.schedule : r.schedule);
+				} else if (l.schedule !== undefined || r.schedule !== undefined) {
+					winner.schedule = structuredClone(l.schedule ?? r.schedule);
 				}
 				// Reconcile FSRS-6 schedule state with the latest merged review's `after` snapshot.
 				const latestRev = latestReviewByProp.get(id);
@@ -1071,12 +1211,37 @@ export function mergeFlashcardsJson(
 				if (Array.isArray(copy.propositionIds)) copy.propositionIds = copy.propositionIds.filter((pid) => Object.hasOwn(propositions, pid));
 				decks.push(copy);
 			}
-		} else if (r && !l) {
+			} else if (r && !l) {
 			if (!b || stableJson(r) !== stableJson(b)) {
 				const copy = structuredClone(r);
 				if (Array.isArray(copy.propositionIds)) copy.propositionIds = copy.propositionIds.filter((pid) => Object.hasOwn(propositions, pid));
 				decks.push(copy);
 			}
+		}
+	}
+	// Re-attach any surviving card kept by edit-over-delete so it is never orphaned outside all decks.
+	const listedPropIds = new Set(decks.flatMap((d) => d.propositionIds ?? []));
+	const deckById = new Map(decks.map((d) => [d.id, d]));
+	for (const pid of Object.keys(propositions)) {
+		if (listedPropIds.has(pid)) continue;
+		const candidateDecks = [
+			...(localProps[pid] ? (local.decks ?? []) : []),
+			...(remoteProps[pid] ? (remote.decks ?? []) : []),
+		].filter((d) => Array.isArray(d.propositionIds) && d.propositionIds.includes(pid));
+		const existingDeck = candidateDecks.map((d) => deckById.get(d.id)).find((d) => d !== undefined);
+		if (existingDeck) {
+			if (!Array.isArray(existingDeck.propositionIds)) existingDeck.propositionIds = [];
+			existingDeck.propositionIds.push(pid);
+			listedPropIds.add(pid);
+			continue;
+		}
+		const sourceDeck = candidateDecks[0];
+		if (sourceDeck) {
+			const restored = structuredClone(sourceDeck);
+			restored.propositionIds = (restored.propositionIds ?? []).filter((id) => Object.hasOwn(propositions, id));
+			decks.push(restored);
+			deckById.set(restored.id, restored);
+			for (const id of restored.propositionIds) listedPropIds.add(id);
 		}
 	}
 	const deckIdSet = new Set(decks.map((d) => d.id));
@@ -1167,6 +1332,9 @@ export interface PlanSyncInput {
 	readonly deviceName: string;
 	readonly now?: Date;
 	readonly makeChatId?: () => string;
+	/** Finished jobs on this device whose result still waits for its chat. They never sync, but must follow a chat that splits. */
+	readonly heldJobs?: ReadonlyMap<string, Buffer>;
+	readonly localFormats?: FormatVersions;
 }
 
 function bufEqual(a: Buffer | undefined, b: Buffer | undefined): boolean {
@@ -1180,6 +1348,8 @@ function bufEqual(a: Buffer | undefined, b: Buffer | undefined): boolean {
  * Compares (base, local, remote) without relying on wall-clock timestamps.
  */
 export function planThreeWaySync(input: PlanSyncInput): SyncPlan {
+	const supportedFormats = input.localFormats ?? detectDataFormats(input.local, SUPPORTED_DATA_FORMATS);
+	assertCompatibleData(input.remote, supportedFormats);
 	const now = input.now ?? new Date();
 	const localWrites = new Map<string, Buffer>();
 	const localDeletes = new Set<string>();
@@ -1359,21 +1529,25 @@ export function planThreeWaySync(input: PlanSyncInput): SyncPlan {
 			if (isChatPath(rel)) {
 				const outcome = mergeChatRecords(lRaw.toString("utf8"), rRaw.toString("utf8"), input.deviceName, now, input.makeChatId, bRaw?.toString("utf8") ?? null);
 				const canonicalBuf = Buffer.from(outcome.canonical);
-				if (!bufEqual(canonicalBuf, lRaw)) localWrites.set(rel, canonicalBuf);
-				if (!bufEqual(canonicalBuf, rRaw)) remoteWrites.set(rel, canonicalBuf);
-				nextBase.set(rel, canonicalBuf);
+				// Files land in this order. The copy goes first, so a write that fails or stops in between
+				// never leaves this device's own reply in no file.
 				if (outcome.forked) {
 					const forkBuf = Buffer.from(outcome.forked.content);
 					localWrites.set(outcome.forked.path, forkBuf);
 					remoteWrites.set(outcome.forked.path, forkBuf);
 					nextBase.set(outcome.forked.path, forkBuf);
 					chatForks.set(outcome.forked.oldChatId, outcome.forked.newChatId);
+				}
+				if (!bufEqual(canonicalBuf, lRaw)) localWrites.set(rel, canonicalBuf);
+				if (!bufEqual(canonicalBuf, rRaw)) remoteWrites.set(rel, canonicalBuf);
+				nextBase.set(rel, canonicalBuf);
+				if (outcome.forked) {
 					resolutions.push({
 						path: rel,
 						action: "forked-chat",
 						label: humanLabelForPath(rel, lRaw),
 						chatId: outcome.forked.newChatId,
-						detail: `Both devices answered independently — saved your local reply as "${outcome.forked.title}".`,
+						detail: `Both devices answered independently. Saved your local reply as "${outcome.forked.title}".`,
 					});
 				}
 				continue;
@@ -1404,11 +1578,12 @@ export function planThreeWaySync(input: PlanSyncInput): SyncPlan {
 			const safeDev = input.deviceName.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "device";
 			const copyPath = `${stem}.conflict-${safeDev}${ext}`;
 			if (isAllowedSyncPath(copyPath)) {
-				localWrites.set(rel, rRaw);
-				nextBase.set(rel, rRaw);
+				// The copy lands first, so a write that fails in between never leaves the local edit in no file.
 				localWrites.set(copyPath, lRaw);
 				remoteWrites.set(copyPath, lRaw);
 				nextBase.set(copyPath, lRaw);
+				localWrites.set(rel, rRaw);
+				nextBase.set(rel, rRaw);
 				resolutions.push({ path: rel, action: "saved-conflict-copy", label: humanLabelForPath(rel), detail: `Kept remote version; saved your local version as ${copyPath}.` });
 			} else {
 				// Fixed-ID files (e.g. flashcards/sources/<uuid>.md) cannot take a .conflict suffix: preserve local rather than silently overwriting.
@@ -1416,6 +1591,33 @@ export function planThreeWaySync(input: PlanSyncInput): SyncPlan {
 				nextBase.set(rel, lRaw);
 				resolutions.push({ path: rel, action: "saved-conflict-copy", label: humanLabelForPath(rel), detail: "Kept your local edits (source file IDs cannot be renamed)." });
 			}
+		}
+	}
+
+	// The app looks up extraction rows by chat id, and a message's fingerprint does not include it. A copy of a split
+	// chat with no rows of its own would read as never extracted, and its next turn would extract the whole lesson again.
+	const coverage = nextBase.get(COVERAGE_LEDGER);
+	if (coverage && chatForks.size > 0) {
+		const before = coverage.toString("utf8");
+		const after = copyCoverageRows(before, chatForks);
+		if (after !== before) {
+			const buf = Buffer.from(after);
+			localWrites.set(COVERAGE_LEDGER, buf);
+			remoteWrites.set(COVERAGE_LEDGER, buf);
+			nextBase.set(COVERAGE_LEDGER, buf);
+		}
+	}
+
+	// A finished job whose result still waits for its chat is never synced, so the loop above never saw it. It must
+	// still point at the chat that holds its tool call. This reads the chats as this plan leaves them, so a copy that
+	// only arrives as a plain pull (an earlier sync could not write here) is found too.
+	if (input.heldJobs && input.heldJobs.size > 0) {
+		const chatsAfter = new Map<string, Buffer>();
+		for (const [rel, buf] of [...input.local, ...localWrites]) if (isChatPath(rel)) chatsAfter.set(rel, buf);
+		for (const rel of localDeletes) chatsAfter.delete(rel);
+		for (const [rel, raw] of input.heldJobs) {
+			const relinked = relinkHeldJob(raw, chatsAfter);
+			if (relinked) localWrites.set(rel, relinked);
 		}
 	}
 
@@ -1448,6 +1650,52 @@ function humanLabelForPath(rel: string, content?: Buffer): string {
 	if (rel.startsWith("prompts/")) return `Prompt (${rel.slice("prompts/".length)})`;
 	if (rel.startsWith("themes/")) return `Theme (${rel.slice("themes/".length, -".json".length)})`;
 	return rel;
+}
+
+/** Appends a copy of each row of a split chat under the id of its copy. Rows the copy already has are not added twice. */
+function copyCoverageRows(raw: string, chatForks: ReadonlyMap<string, string>): string {
+	const lines = splitLedgerLines(raw);
+	const have = new Set(lines);
+	const added: string[] = [];
+	for (const line of lines) {
+		let row: unknown;
+		try { row = JSON.parse(line); } catch { continue; }
+		const copyId = isObject(row) && typeof row.chatId === "string" ? chatForks.get(row.chatId) : undefined;
+		if (!copyId) continue;
+		const copy = JSON.stringify({ ...(row as Record<string, unknown>), chatId: copyId });
+		if (have.has(copy)) continue;
+		have.add(copy);
+		added.push(copy);
+	}
+	return added.length > 0 ? `${[...lines, ...added].join("\n")}\n` : raw;
+}
+
+/** True when one of the chat's messages holds a tool call block with this id. A tool result that only names the call does not count. */
+function holdsToolCall(chat: Buffer, toolCallId: string): boolean {
+	if (!chat.includes(toolCallId)) return false;
+	try {
+		const parsed = JSON.parse(chat.toString("utf8")) as unknown;
+		const messages = isObject(parsed) && Array.isArray(parsed.messages) ? parsed.messages : [];
+		return messages.some((m) => isObject(m) && Array.isArray(m.content) && m.content.some((b) => isObject(b) && b.type === "toolCall" && b.id === toolCallId));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * A finished job waiting to deliver follows the chat that holds its tool call, but only when its own chat no longer
+ * does and exactly one other chat does. With two candidates it stays where it is rather than guess.
+ */
+function relinkHeldJob(raw: Buffer, chats: ReadonlyMap<string, Buffer>): Buffer | null {
+	let job: unknown;
+	try { job = JSON.parse(raw.toString("utf8")); } catch { return null; }
+	if (!isObject(job) || typeof job.chatId !== "string" || typeof job.toolCallId !== "string" || !job.toolCallId) return null;
+	const own = chats.get(`chats/${job.chatId}.json`);
+	if (own && holdsToolCall(own, job.toolCallId)) return null;
+	const holders = [...chats].filter(([, buf]) => holdsToolCall(buf, job.toolCallId as string));
+	if (holders.length !== 1) return null;
+	const chatId = holders[0]![0].slice("chats/".length, -".json".length);
+	return Buffer.from(JSON.stringify({ ...job, chatId }, null, "\t"));
 }
 
 function maybeRelinkJob(raw: Buffer, chatForks: ReadonlyMap<string, string>): Buffer | null {

@@ -10,7 +10,7 @@ import type { PublicSyncStatus, SyncRunResult } from "./backend.ts";
 export type LabelStatus = Pick<
 	PublicSyncStatus,
 	"busy" | "connected" | "repo" | "encryptionLocked" | "encryptionMismatch" | "remoteAhead" | "hostHooksAvailable" | "lastSyncAt" | "lastError" | "lastLocalChangeAt"
->;
+> & { readonly publicRepoWarning?: boolean; readonly tokenInvalid?: boolean };
 
 /** What the status said when Sync now found the app busy. Any later sync, good or failed, changes it. */
 export interface WaitMark {
@@ -46,7 +46,7 @@ export function actionReloads(status: LabelStatus | null, waiting: WaitMark | nu
 export function syncActionName(status: LabelStatus | null, waiting: WaitMark | null, loadedAt: number): string {
 	if (status?.busy) return "Syncing…";
 	if (!status?.connected || !status.repo) return "Set up sync";
-	if (status.encryptionLocked || status.encryptionMismatch) return "Sync needs attention";
+	if (status.encryptionLocked || status.encryptionMismatch || status.publicRepoWarning || status.tokenInvalid) return "Sync needs attention";
 	if (waiting && waiting.lastSyncAt === status.lastSyncAt && waiting.lastError === status.lastError) return "Sync queued";
 	if (needsReload(status, loadedAt)) return RELOAD_LABEL;
 	if (status.remoteAhead) return "Sync updates";

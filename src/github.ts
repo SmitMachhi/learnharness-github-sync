@@ -565,6 +565,13 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		deletions: ReadonlySet<string>;
 		message: string;
 		orphan?: boolean;
+		/** Already-uploaded blob SHAs keyed by path, skipped in Phase 1. */
+		knownBlobs?: ReadonlyMap<string, string>;
+		/** Called as each blob upload succeeds so interrupted large pushes can resume. */
+		onBlobUploaded?: (path: string, sha: string) => void;
+		/** Runs once the commit exists and just before the branch moves to it, so the caller can
+		 *  write down what it is about to push. A throw here stops the push. */
+		beforeRefUpdate?: (info: { parentSha: string; commitSha: string }) => void | Promise<void>;
 		signal?: AbortSignal;
 	}): Promise<{ commitSha: string; treeSha: string }> {
 		const { owner, repo, branch, uploads, deletions, message, orphan = false, signal } = params;
@@ -595,9 +602,9 @@ export function createGitHubClient(config: GitHubClientConfig) {
 			}
 		}
 
-		// Phase 1: upload changed blobs concurrently (aborting sibling workers on first failure).
-		const uploadEntries = [...uploads.entries()];
-		const uploadedShas = await runPool(
+		// Phase 1: upload changed blobs concurrently (reusing any cached SHAs from prior interrupted attempts).
+		const uploadEntries = [...uploads.entries()].filter(([rel]) => !params.knownBlobs?.has(rel));
+		const newlyUploaded = await runPool(
 			uploadEntries,
 			DEFAULT_CONCURRENCY,
 			async ([rel, buf], itemSignal) => {
@@ -610,10 +617,17 @@ export function createGitHubClient(config: GitHubClientConfig) {
 					},
 				);
 				const data = (await res.json()) as { sha: string };
+				params.onBlobUploaded?.(rel, data.sha);
 				return { path: rel, sha: data.sha };
 			},
 			signal,
 		);
+		const uploadedShas: Array<{ path: string; sha: string }> = [
+			...[...uploads.keys()]
+				.filter((rel) => params.knownBlobs?.has(rel))
+				.map((rel) => ({ path: rel, sha: params.knownBlobs!.get(rel)! })),
+			...newlyUploaded,
+		];
 
 		// Phase 2: build tree (with base_tree for incremental deltas, or fresh tree for orphan reset).
 		const treeItems: Array<{ path: string; mode: "100644"; type: "blob"; sha: string | null }> = [];
@@ -655,6 +669,7 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		const commitData = (await commitRes.json()) as { sha: string };
 
 		// Phase 4: atomic compare-and-swap branch pointer update.
+		await params.beforeRefUpdate?.({ parentSha: parentSha!, commitSha: commitData.sha });
 		if (orphan) {
 			// A new history is never a fast-forward, and REST force:true overwrites whatever is there.
 			// GraphQL updateRefs moves the branch only if it still points at parentSha.
@@ -670,6 +685,37 @@ export function createGitHubClient(config: GitHubClientConfig) {
 			);
 		}
 		return { commitSha: commitData.sha, treeSha: treeData.sha };
+	}
+
+	/** True when `targetSha` is `headSha` or one of its ancestors. The walk stops at `stopSha`
+	 *  (a commit known to come before the target) and after `maxCommits` commits. */
+	async function commitReaches(
+		owner: string,
+		repo: string,
+		headSha: string,
+		targetSha: string,
+		stopSha: string | undefined,
+		signal?: AbortSignal,
+		maxCommits = 200,
+	): Promise<boolean> {
+		const seen = new Set<string>();
+		let queue = [headSha];
+		while (queue.length > 0 && seen.size < maxCommits) {
+			const next: string[] = [];
+			for (const sha of queue) {
+				if (sha === targetSha) return true;
+				if (sha === stopSha || seen.has(sha)) continue;
+				seen.add(sha);
+				const res = await apiFetch(
+					`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits/${encodeURIComponent(sha)}`,
+					{ signal },
+				);
+				const data = (await res.json()) as { parents?: Array<{ sha?: string }> };
+				for (const parent of data.parents ?? []) if (parent.sha) next.push(parent.sha);
+			}
+			queue = next;
+		}
+		return false;
 	}
 
 	async function swapRefExactly(params: {
@@ -726,6 +772,7 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		fetchTree,
 		fetchBlobs,
 		commitChanges,
+		commitReaches,
 	};
 }
 

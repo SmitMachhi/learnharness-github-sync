@@ -33,6 +33,8 @@ describe("syncActionName", () => {
 		assert.equal(syncActionName({ ...ready, remoteAhead: true }, null, LOADED_AT), "Sync updates");
 		assert.equal(syncActionName({ ...ready, connected: false }, null, LOADED_AT), "Set up sync");
 		assert.equal(syncActionName({ ...ready, encryptionLocked: true }, null, LOADED_AT), "Sync needs attention");
+		assert.equal(syncActionName({ ...ready, publicRepoWarning: true } as LabelStatus, null, LOADED_AT), "Sync needs attention");
+		assert.equal(syncActionName({ ...ready, tokenInvalid: true } as LabelStatus, null, LOADED_AT), "Sync needs attention");
 		assert.equal(syncActionName(null, null, LOADED_AT), "Set up sync");
 	});
 

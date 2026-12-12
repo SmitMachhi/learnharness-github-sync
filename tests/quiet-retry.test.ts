@@ -93,16 +93,16 @@ function startApp(opts: { host?: { acquireHold: () => null }; seed?: Record<stri
 }
 
 describe("Sync now while LearnHarness is busy", () => {
-	it("tries again by itself after the next quiet stretch, and keeps trying while busy", async () => {
+	it("tries again by itself after the next idle stretch, and keeps trying while busy", async () => {
 		const x = startApp();
 		x.connect();
 		assert.equal((await x.call("sync")).status, "busy");
 		assert.equal(x.app.idleChecks, 1);
-		await x.tick(14_999);
-		assert.equal(x.app.idleChecks, 1, "waits for the quiet stretch");
+		await x.tick(4_999);
+		assert.equal(x.app.idleChecks, 1, "waits for the idle stretch");
 		await x.tick(1);
-		assert.equal(x.app.idleChecks, 2, "tries again after 15 seconds");
-		await x.tick(15_000);
+		assert.equal(x.app.idleChecks, 2, "tries again after 5 seconds");
+		await x.tick(5_000);
 		assert.equal(x.app.idleChecks, 3, "and again while the app stays busy");
 	});
 
@@ -110,7 +110,7 @@ describe("Sync now while LearnHarness is busy", () => {
 		const x = startApp();
 		x.connect(false);
 		assert.equal((await x.call("sync")).status, "busy");
-		await x.tick(15_000);
+		await x.tick(5_000);
 		assert.equal(x.app.idleChecks, 2);
 	});
 
@@ -125,16 +125,16 @@ describe("Sync now while LearnHarness is busy", () => {
 });
 
 describe("Flashcard reviews and plugin settings changes", () => {
-	it("start one sync about 20 seconds after the file changed", async () => {
+	it("start one sync about 10 seconds after the file changed", async () => {
 		const x = startApp();
 		x.connect();
 		x.write(CARDS, JSON.stringify({ reviews: [{ id: "r1" }] }));
 		await x.tick(5_000);
-		assert.equal(x.app.idleChecks, 0, "the sync waits for the quiet stretch");
-		await x.tick(14_999);
+		assert.equal(x.app.idleChecks, 0, "the sync waits for the idle stretch");
+		await x.tick(4_999);
 		assert.equal(x.app.idleChecks, 0);
 		await x.tick(1);
-		assert.equal(x.app.idleChecks, 1, "the review syncs 20 seconds after it was saved");
+		assert.equal(x.app.idleChecks, 1, "the review syncs 10 seconds after it was saved");
 	});
 
 	it("also start one for core plugin settings", async () => {
@@ -142,14 +142,14 @@ describe("Flashcard reviews and plugin settings changes", () => {
 		x.connect();
 		x.write(SETTINGS, JSON.stringify({ retention: 0.9 }));
 		await x.tick(5_000);
-		await x.tick(15_000);
+		await x.tick(5_000);
 		assert.equal(x.app.idleChecks, 1);
 	});
 
 	it("do not count files that already existed at start", async () => {
 		const x = startApp({ seed: { [CARDS]: JSON.stringify({ reviews: [] }), [SETTINGS]: "{}" } });
 		x.connect();
-		await x.tick(45_000);
+		await x.tick(15_000);
 		assert.equal(x.app.idleChecks, 0, "nothing changed, nothing synced");
 	});
 
@@ -158,7 +158,7 @@ describe("Flashcard reviews and plugin settings changes", () => {
 		x.connect();
 		x.write(CARDS, JSON.stringify({ reviews: [{ id: "r1" }] }));
 		await x.tick(5_000);
-		await x.tick(15_000);
+		await x.tick(5_000);
 		assert.equal(x.app.idleChecks, 1);
 	});
 

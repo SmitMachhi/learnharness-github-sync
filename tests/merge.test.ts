@@ -8,6 +8,7 @@ import {
 	detectCaseCollisions,
 	encryptPayload,
 	extractPortableSettings,
+	canHoldSyncedFiles,
 	isAllowedSyncPath,
 	isForeignRepo,
 	isJobAwaitingDelivery,
@@ -49,6 +50,31 @@ describe("github-sync merge & policy", () => {
 		assert.equal(isAllowedSyncPath("../auth.json"), false);
 		assert.equal(isAllowedSyncPath("C:\\Users\\alice\\chats\\c1.json"), false);
 		assert.deepEqual(detectCaseCollisions(["chats/A.json", "chats/a.json"]), ["chats/A.json vs chats/a.json"]);
+	});
+
+	it("refuses any spelling of an allowed path that differs from its normalized form", () => {
+		assert.equal(isAllowedSyncPath("prompts\\a.md"), false);
+		assert.equal(isAllowedSyncPath("chats\\c1.json"), false);
+		assert.equal(isAllowedSyncPath("core-plugin-data\\flashcards\\flashcards.json"), false);
+		assert.equal(isAllowedSyncPath("prompts/teacher\\01.md"), false);
+		assert.equal(isAllowedSyncPath("prompts//a.md"), false);
+		assert.equal(isAllowedSyncPath("prompts/./a.md"), false);
+		assert.equal(isAllowedSyncPath("/prompts/a.md"), false);
+		assert.equal(isAllowedSyncPath("prompts/a.md/"), false);
+		// The normalized spelling of the same files still passes.
+		assert.equal(isAllowedSyncPath("prompts/a.md"), true);
+		assert.equal(isAllowedSyncPath("chats/c1.json"), true);
+	});
+
+	it("knows which paths can hold synced files, so only links there are worth a note", () => {
+		for (const rel of [
+			"settings.json", "chats", "chats/c1.json", "jobs", "themes", "graph", "graph/nodes.jsonl", "prompts", "prompts/teacher", "prompts/teacher/01.md",
+			"core-plugin-data", "core-plugin-data/flashcards", "core-plugin-data/flashcards/sources", "core-plugin-data/drawing-pad",
+		]) assert.equal(canHoldSyncedFiles(rel), true, rel);
+		for (const rel of [
+			"notes", "plugins", "chats/extras", "graph/cache", "core-plugin-data/drawing-pad/cache", "core-plugin-data/coding-questions/test-runs",
+			"core-plugin-data/other-plugin", "prompts/bad folder",
+		]) assert.equal(canHoldSyncedFiles(rel), false, rel);
 	});
 
 	it("splits settings.json cleanly across API1/API2 and Windows/macOS without ping-pong or lockout", () => {
@@ -464,5 +490,456 @@ describe("github-sync merge & policy", () => {
 		assert.equal(isJobAwaitingDelivery(job({ status: "done", delivery: { kind: "result", status: "delivered" } })), false);
 		assert.equal(isJobAwaitingDelivery(job({ status: "done" })), false);
 		assert.equal(isJobAwaitingDelivery("{ not json"), false);
+	});
+});
+
+describe("github-sync when one chat splits in two", () => {
+	const chatText = (messages: Array<{ id: string; role?: string; content?: unknown }>) => JSON.stringify({ id: "c1", title: "Linear Algebra", messages });
+	const shared = [{ id: "m1" }, { id: "m2" }];
+	const sides = {
+		base: chatText(shared),
+		local: chatText([...shared, { id: "m3_local" }]),
+		remote: chatText([...shared, { id: "m3_remote" }]),
+	};
+	const buf = (text: string) => Buffer.from(text);
+	const row = (chatId: string, fp: string) => JSON.stringify({ chatId, fp, tokens: 4800, foldedAt: "2026-11-25T12:00:00.000Z" });
+	const ledger = (...rows: string[]) => `${rows.join("\n")}\n`;
+	const forkId = "c1_fork";
+	const rowsOf = (raw: string | undefined, chatId: string) =>
+		(raw ?? "").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { chatId: string; fp: string }).filter((r) => r.chatId === chatId).map((r) => r.fp);
+
+	/** One chat that both sides answered differently, plus any extra files each side holds. */
+	function splitPlan(extra: { base?: Record<string, string>; local?: Record<string, string>; remote?: Record<string, string> } = {}) {
+		const files = (chat: string, more: Record<string, string> = {}) => new Map(Object.entries({ "chats/c1.json": chat, ...more }).map(([k, v]) => [k, buf(v)]));
+		return planThreeWaySync({
+			base: files(sides.base, extra.base),
+			local: files(sides.local, extra.local),
+			remote: files(sides.remote, extra.remote),
+			deviceName: "Laptop",
+			makeChatId: () => forkId,
+		});
+	}
+
+	describe("write order", () => {
+		it("writes the copy before it replaces the chat it copies from", () => {
+			const order = [...splitPlan().localWrites.keys()];
+			assert.ok(order.includes(`chats/${forkId}.json`) && order.includes("chats/c1.json"), `both chat files are written: ${order.join(", ")}`);
+			assert.ok(order.indexOf(`chats/${forkId}.json`) < order.indexOf("chats/c1.json"), `the copy must land first, got ${order.join(", ")}`);
+		});
+
+		it("writes the conflict copy before it replaces the text file it copies from", () => {
+			const plan = planThreeWaySync({
+				base: new Map([["prompts/teacher.md", buf("base")]]),
+				local: new Map([["prompts/teacher.md", buf("local edit")]]),
+				remote: new Map([["prompts/teacher.md", buf("remote edit")]]),
+				deviceName: "Laptop",
+			});
+			assert.deepEqual([...plan.localWrites.keys()], ["prompts/teacher.conflict-Laptop.md", "prompts/teacher.md"]);
+		});
+	});
+
+	describe("extraction coverage", () => {
+		const COVERAGE = "graph/coverage.jsonl";
+
+		it("gives the copy the extraction rows its chat already had, and only those", () => {
+			const same = ledger(row("c1", "fp_m1"), row("c1", "fp_m2"), row("other", "fp_x"));
+			const plan = splitPlan({ base: { [COVERAGE]: same }, local: { [COVERAGE]: same }, remote: { [COVERAGE]: same } });
+			assert.ok(plan.resolutions.some((r) => r.action === "forked-chat"), "the chat did split");
+			const written = plan.localWrites.get(COVERAGE)?.toString("utf8");
+			assert.deepEqual(rowsOf(written, forkId), ["fp_m1", "fp_m2"], "the copy holds the old chat's rows");
+			assert.deepEqual(rowsOf(written, "c1"), ["fp_m1", "fp_m2"], "the old chat keeps its rows");
+			assert.deepEqual(rowsOf(written, "other"), ["fp_x"], "other chats are not copied");
+			assert.equal(plan.remoteWrites.get(COVERAGE)?.toString("utf8"), written, "GitHub gets the same rows, so the other device agrees");
+			assert.equal(plan.nextBase.get(COVERAGE)?.toString("utf8"), written, "and so does the saved base");
+		});
+
+		it("also covers messages this device extracted from its own side before the split", () => {
+			const before = ledger(row("c1", "fp_m2"));
+			const plan = splitPlan({ base: { [COVERAGE]: before }, local: { [COVERAGE]: ledger(row("c1", "fp_m2"), row("c1", "fp_m3_local")) }, remote: { [COVERAGE]: before } });
+			assert.deepEqual(rowsOf(plan.localWrites.get(COVERAGE)?.toString("utf8"), forkId), ["fp_m2", "fp_m3_local"]);
+			assert.deepEqual(rowsOf(plan.remoteWrites.get(COVERAGE)?.toString("utf8"), forkId), ["fp_m2", "fp_m3_local"]);
+		});
+
+		it("copies the rows from the combined ledger when both sides added rows", () => {
+			const before = ledger(row("c1", "fp_m2"));
+			const plan = splitPlan({
+				base: { [COVERAGE]: before },
+				local: { [COVERAGE]: ledger(row("c1", "fp_m2"), row("c1", "fp_m3_local")) },
+				remote: { [COVERAGE]: ledger(row("c1", "fp_m2"), row("c1", "fp_m3_remote")) },
+			});
+			assert.deepEqual(rowsOf(plan.localWrites.get(COVERAGE)?.toString("utf8"), forkId).sort(), ["fp_m2", "fp_m3_local", "fp_m3_remote"]);
+		});
+
+		it("adds nothing twice when the copy already has its rows", () => {
+			const done = ledger(row("c1", "fp_m2"), row(forkId, "fp_m2"));
+			const plan = splitPlan({ base: { [COVERAGE]: done }, local: { [COVERAGE]: done }, remote: { [COVERAGE]: done } });
+			assert.equal(plan.localWrites.has(COVERAGE), false, "the ledger is left as it is");
+			assert.equal(plan.remoteWrites.has(COVERAGE), false);
+		});
+
+		it("leaves the ledger alone when no chat splits, or the split chat had no rows", () => {
+			const rows = ledger(row("c1", "fp_m2"));
+			const noSplit = planThreeWaySync({
+				base: new Map([["chats/c1.json", buf(sides.base)], [COVERAGE, buf(rows)]]),
+				local: new Map([["chats/c1.json", buf(sides.local)], [COVERAGE, buf(rows)]]),
+				remote: new Map([["chats/c1.json", buf(sides.base)], [COVERAGE, buf(rows)]]),
+				deviceName: "Laptop",
+			});
+			assert.equal(noSplit.localWrites.has(COVERAGE) || noSplit.remoteWrites.has(COVERAGE), false);
+			const other = ledger(row("other", "fp_x"));
+			const noRows = splitPlan({ base: { [COVERAGE]: other }, local: { [COVERAGE]: other }, remote: { [COVERAGE]: other } });
+			assert.ok(noRows.resolutions.some((r) => r.action === "forked-chat"));
+			assert.equal(noRows.localWrites.has(COVERAGE) || noRows.remoteWrites.has(COVERAGE), false);
+		});
+	});
+
+	describe("a finished job still waiting to deliver", () => {
+		const JOB = "jobs/j_local.json";
+		const toolCall = (id: string) => ({ id: `m_${id}`, role: "assistant", content: [{ type: "toolCall", id, name: "research", arguments: {} }] });
+		const toolResult = (id: string) => ({ id: `r_${id}`, role: "toolResult", toolCallId: id, content: [] });
+		const job = (chatId: string) => JSON.stringify({ id: "j_local", kind: "research", chatId, toolCallId: "t_research", status: "done", delivery: { kind: "result", status: "pending" } });
+		const held = new Map([[JOB, buf(job("c1"))]]);
+		const chatIdOf = (raw: Buffer | undefined) => (raw ? (JSON.parse(raw.toString("utf8")) as { chatId: string }).chatId : undefined);
+
+		it("follows the copy that holds its tool call when the chat splits", () => {
+			const plan = planThreeWaySync({
+				base: new Map([["chats/c1.json", buf(chatText(shared))]]),
+				local: new Map([["chats/c1.json", buf(chatText([...shared, toolCall("t_research")]))]]),
+				remote: new Map([["chats/c1.json", buf(chatText([...shared, { id: "m3_remote" }]))]]),
+				deviceName: "Laptop",
+				makeChatId: () => forkId,
+				heldJobs: held,
+			});
+			assert.equal(chatIdOf(plan.localWrites.get(JOB)), forkId);
+			assert.equal(plan.remoteWrites.has(JOB), false, "a waiting result never goes to GitHub");
+			assert.equal(plan.nextBase.has(JOB), false, "and is never part of the base");
+			const order = [...plan.localWrites.keys()];
+			assert.ok(order.indexOf(JOB) > order.indexOf(`chats/${forkId}.json`), "the job points at the copy only after the copy is written");
+			assert.equal(plan.changedLocal, true);
+		});
+
+		it("stays on its chat when that chat still holds the tool call, even if the copy holds it too", () => {
+			const withCall = [...shared, toolCall("t_research")];
+			const plan = planThreeWaySync({
+				base: new Map([["chats/c1.json", buf(chatText(withCall))]]),
+				local: new Map([["chats/c1.json", buf(chatText([...withCall, { id: "m4_local" }]))]]),
+				remote: new Map([["chats/c1.json", buf(chatText([...withCall, { id: "m4_remote" }]))]]),
+				deviceName: "Laptop",
+				makeChatId: () => forkId,
+				heldJobs: held,
+			});
+			assert.ok(plan.resolutions.some((r) => r.action === "forked-chat"));
+			assert.equal(plan.localWrites.has(JOB), false);
+		});
+
+		it("is not fooled by a tool result that only names the call", () => {
+			const plan = planThreeWaySync({
+				base: new Map([["chats/c1.json", buf(chatText(shared))]]),
+				local: new Map([["chats/c1.json", buf(chatText([...shared, toolResult("t_research")]))]]),
+				remote: new Map([["chats/c1.json", buf(chatText([...shared, { id: "m3_remote" }]))]]),
+				deviceName: "Laptop",
+				makeChatId: () => forkId,
+				heldJobs: held,
+			});
+			assert.equal(plan.localWrites.has(JOB), false, "only a tool call block holds the call");
+		});
+
+		it("follows the copy when the copy arrives as a plain pull, not as a split in this plan", () => {
+			// An earlier sync pushed the copy but could not write here. Now GitHub's chat and the copy both come down.
+			const withCall = chatText([...shared, toolCall("t_research")]);
+			const plan = planThreeWaySync({
+				base: new Map([["chats/c1.json", buf(withCall)]]),
+				local: new Map([["chats/c1.json", buf(withCall)]]),
+				remote: new Map([
+					["chats/c1.json", buf(chatText([...shared, { id: "m3_remote" }]))],
+					[`chats/${forkId}.json`, buf(JSON.stringify({ id: forkId, title: "Copy (Laptop): Linear Algebra", messages: [...shared, toolCall("t_research")] }))],
+				]),
+				deviceName: "Laptop",
+				heldJobs: held,
+			});
+			assert.equal(plan.resolutions.some((r) => r.action === "forked-chat"), false);
+			assert.equal(chatIdOf(plan.localWrites.get(JOB)), forkId);
+		});
+
+		it("is left where it is when two chats could hold its tool call", () => {
+			const plan = planThreeWaySync({
+				base: new Map([["chats/c1.json", buf(chatText(shared))]]),
+				local: new Map([
+					["chats/c1.json", buf(chatText([...shared, toolCall("t_research")]))],
+					["chats/c2.json", buf(JSON.stringify({ id: "c2", title: "Other", messages: [toolCall("t_research")] }))],
+				]),
+				remote: new Map([["chats/c1.json", buf(chatText([...shared, { id: "m3_remote" }]))]]),
+				deviceName: "Laptop",
+				makeChatId: () => forkId,
+				heldJobs: held,
+			});
+			assert.equal(plan.localWrites.has(JOB), false, "no guessing between two chats");
+		});
+
+		it("is left alone when its chat does not split", () => {
+			const same = new Map([["chats/c1.json", buf(chatText([...shared, toolCall("t_research")]))]]);
+			const plan = planThreeWaySync({ base: same, local: same, remote: same, deviceName: "Laptop", heldJobs: held });
+			assert.equal(plan.localWrites.has(JOB), false);
+			assert.equal(plan.changedLocal, false);
+		});
+	});
+
+	describe("C18: Flashcards field-by-field card merge", () => {
+		const baseFc = () => ({
+			version: 1,
+			revision: 5,
+			settings: { retention: 0.9, modelOverride: null },
+			decks: [{ id: "d1", name: "Calculus", propositionIds: ["p1"] }],
+			propositions: {
+				p1: {
+					id: "p1",
+					origin: "manual",
+					name: "Power rule",
+					statement: "Original statement",
+					cues: [{ id: "c1", question: "What is d/dx of x^2", answer: "2x", latestRating: null as number | null }],
+					schedule: { due: 1000, stability: 0, difficulty: 0, elapsed_days: 0, scheduled_days: 0, reps: 0, lapses: 0, learning_steps: 0, state: 0, last_review: null as number | null },
+					firstReviewedAt: null as number | null,
+					learningCueId: null as string | null,
+					version: 1,
+				},
+			},
+			reviews: [] as Array<Record<string, unknown>>,
+			batches: [],
+		});
+
+		it("keeps local cue wording edits when another device reviewed the same cue (tie version)", () => {
+			const edited = baseFc();
+			edited.propositions.p1.cues[0]!.question = "What is the derivative of x squared?";
+			edited.propositions.p1.cues[0]!.answer = "Two x";
+			edited.propositions.p1.version++;
+			edited.revision++;
+
+			const reviewed = baseFc();
+			const after = { due: 90_000_000, stability: 2.3, difficulty: 5.1, elapsed_days: 0, scheduled_days: 0, reps: 1, lapses: 0, learning_steps: 1, state: 1, last_review: 80_000_000 };
+			reviewed.propositions.p1.schedule = after;
+			reviewed.propositions.p1.learningCueId = "c1";
+			reviewed.propositions.p1.firstReviewedAt = 80_000_000;
+			reviewed.propositions.p1.cues[0]!.latestRating = 3;
+			(reviewed.propositions.p1.cues[0] as Record<string, unknown>).lastReviewedAt = 80_000_000;
+			reviewed.propositions.p1.version++;
+			reviewed.revision++;
+			reviewed.reviews.push({ id: "rev-1", propositionId: "p1", cueId: "c1", rating: 3, at: 80_000_000, after });
+
+			const merged = mergeFlashcardsJson(JSON.stringify(baseFc()), JSON.stringify(edited), JSON.stringify(reviewed));
+			for (const raw of [merged.localResult, merged.portableResult]) {
+				const p1 = JSON.parse(raw).propositions.p1;
+				assert.equal(p1.cues[0].question, "What is the derivative of x squared?");
+				assert.equal(p1.cues[0].answer, "Two x");
+				assert.equal(p1.cues[0].latestRating, 3);
+			}
+		});
+
+		it("keeps remote cue wording edits when local device reviewed twice (higher local version)", () => {
+			const edited = baseFc();
+			edited.propositions.p1.cues[0]!.question = "Updated Q";
+			edited.propositions.p1.cues[0]!.answer = "Updated A";
+			edited.propositions.p1.version++;
+
+			const reviewedTwice = baseFc();
+			const after = { due: 90_000_000, stability: 2.3, difficulty: 5.1, elapsed_days: 0, scheduled_days: 0, reps: 2, lapses: 0, learning_steps: 1, state: 1, last_review: 80_000_000 };
+			reviewedTwice.propositions.p1.schedule = after;
+			reviewedTwice.propositions.p1.learningCueId = "c1";
+			reviewedTwice.propositions.p1.firstReviewedAt = 80_000_000;
+			reviewedTwice.propositions.p1.cues[0]!.latestRating = 4;
+			(reviewedTwice.propositions.p1.cues[0] as Record<string, unknown>).lastReviewedAt = 80_000_000;
+			reviewedTwice.propositions.p1.version += 2;
+			reviewedTwice.reviews.push({ id: "rev-2", propositionId: "p1", cueId: "c1", rating: 4, at: 80_000_000, after });
+
+			const merged = mergeFlashcardsJson(JSON.stringify(baseFc()), JSON.stringify(reviewedTwice), JSON.stringify(edited));
+			for (const raw of [merged.localResult, merged.portableResult]) {
+				const p1 = JSON.parse(raw).propositions.p1;
+				assert.equal(p1.cues[0].question, "Updated Q");
+				assert.equal(p1.cues[0].answer, "Updated A");
+				assert.equal(p1.cues[0].latestRating, 4);
+			}
+		});
+
+		it("merges different proposition fields edited on separate devices", () => {
+			const local = baseFc();
+			local.propositions.p1.name = "Renamed card";
+			local.propositions.p1.version++;
+
+			const remote = baseFc();
+			remote.propositions.p1.statement = "Updated statement";
+			remote.propositions.p1.version++;
+
+			const merged = mergeFlashcardsJson(JSON.stringify(baseFc()), JSON.stringify(local), JSON.stringify(remote));
+			const p1 = JSON.parse(merged.portableResult).propositions.p1;
+			assert.equal(p1.name, "Renamed card");
+			assert.equal(p1.statement, "Updated statement");
+		});
+	});
+
+	describe("C32: refuses to merge or overwrite newer-stamped chat, graph, or settings formats", () => {
+		it("mergeChatRecords refuses to rewrite a chat stamped newer than this plugin understands", () => {
+			const v2 = JSON.stringify({ id: "c1", title: "T", version: 2, messages: [{ id: "m1" }, { id: "m2" }, { id: "m3" }] });
+			const v3 = JSON.stringify({ id: "c1", title: "T", version: 3, futureField: { keep: true }, messages: [{ id: "m1" }, { id: "m2" }] });
+			assert.throws(() => mergeChatRecords(v2, v3, "Laptop"), /Update LearnHarness/);
+		});
+
+		it("mergeSettingsJson refuses settings stamped newer than this plugin understands", () => {
+			const v1 = JSON.stringify({ version: 1, theme: "dark" });
+			const v2 = JSON.stringify({ version: 2, theme: "light", futurePref: 42 });
+			assert.throws(() => mergeSettingsJson(null, v1, v2), /Update LearnHarness/);
+		});
+
+		it("planThreeWaySync refuses remote chats or graph formats newer than local data", () => {
+			const local = new Map<string, Buffer>([
+				["chats/c1.json", Buffer.from(JSON.stringify({ id: "c1", title: "T", version: 2, messages: [{ id: "m1" }, { id: "m2" }] }))],
+				["graph/format.json", Buffer.from(JSON.stringify({ version: 1 }))],
+			]);
+			const remoteNewChat = new Map<string, Buffer>([
+				["chats/c1.json", Buffer.from(JSON.stringify({ id: "c1", title: "T", version: 3, messages: [{ id: "m1" }] }))],
+			]);
+			assert.throws(() => planThreeWaySync({ base: new Map(), local, remote: remoteNewChat, deviceName: "Laptop" }), /Update LearnHarness/);
+
+			const remoteNewGraph = new Map<string, Buffer>([
+				["graph/format.json", Buffer.from(JSON.stringify({ version: 2 }))],
+			]);
+			assert.throws(() => planThreeWaySync({ base: new Map(), local, remote: remoteNewGraph, deviceName: "Laptop" }), /Update LearnHarness/);
+		});
+	});
+
+	describe("flashcards delete and review conflicts", () => {
+		const fcStore = (decks: Array<{ id: string; name: string; newLimit: number; propositionIds: string[] }>, propositions: Record<string, unknown>, reviews: Array<Record<string, unknown>> = [], revision = 1) =>
+			JSON.stringify({
+				version: 1,
+				revision,
+				settings: { retention: 0.9, learningSteps: [1, 10], relearningSteps: [10], dayStart: 4, fuzz: false, chunkBudget: 4000, modelOverride: null },
+				decks,
+				propositions,
+				reviews,
+				batches: [],
+			});
+		const freshSched = { state: 0, due: 0, stability: 0, difficulty: 0, elapsedDays: 0, scheduledDays: 0, reps: 0, lapses: 0, learningStep: 0, lastReview: null as number | null };
+		const reviewedSched = { state: 2, due: 90_000_000, stability: 3, difficulty: 4.5, elapsedDays: 0, scheduledDays: 1, reps: 1, lapses: 0, learningStep: 0, lastReview: 1_764_065_000_000 };
+		const card = (id: string, schedule = freshSched, version = 1) => ({
+			id,
+			origin: "manual",
+			name: `Card ${id}`,
+			statement: "",
+			cues: [{ id: `${id}-c1`, question: `Question ${id}?`, answer: `Answer ${id}`, latestRating: null as number | null }],
+			schedule,
+			firstReviewedAt: null as number | null,
+			learningCueId: null as string | null,
+			version,
+		});
+		const orphansOf = (raw: string) => {
+			const parsed = JSON.parse(raw) as { decks: Array<{ propositionIds?: string[] }>; propositions: Record<string, unknown> };
+			const listed = new Set(parsed.decks.flatMap((d) => d.propositionIds ?? []));
+			return Object.keys(parsed.propositions).filter((id) => !listed.has(id)).sort();
+		};
+
+		it("keeps a reviewed card in a deck when another device deleted that card", () => {
+			const base = fcStore(
+				[{ id: "d1", name: "Calculus", newLimit: 20, propositionIds: ["p1", "p2"] }],
+				{ p1: card("p1"), p2: card("p2") },
+			);
+			const deleted = fcStore(
+				[{ id: "d1", name: "Calculus", newLimit: 20, propositionIds: ["p2"] }],
+				{ p2: card("p2") },
+				[],
+				2,
+			);
+			const reviewed = fcStore(
+				[{ id: "d1", name: "Calculus", newLimit: 20, propositionIds: ["p1", "p2"] }],
+				{ p1: card("p1", reviewedSched, 2), p2: card("p2") },
+				[{ id: "rev-p1", at: 1_764_065_000_000, propositionId: "p1", cueId: "p1-c1", deckIds: ["d1"], rating: 3, after: reviewedSched }],
+				2,
+			);
+			for (const [local, remote] of [[deleted, reviewed], [reviewed, deleted]] as const) {
+				const merged = mergeFlashcardsJson(base, local, remote);
+				assert.deepEqual(orphansOf(merged.localResult), []);
+				assert.deepEqual(orphansOf(merged.portableResult), []);
+				const out = JSON.parse(merged.portableResult);
+				assert.ok(out.propositions.p1, "reviewed card survives");
+				assert.equal(out.reviews.length, 1);
+			}
+			const plan = planThreeWaySync({
+				base: new Map([["core-plugin-data/flashcards/flashcards.json", Buffer.from(base)]]),
+				local: new Map([["core-plugin-data/flashcards/flashcards.json", Buffer.from(deleted)]]),
+				remote: new Map([["core-plugin-data/flashcards/flashcards.json", Buffer.from(reviewed)]]),
+				deviceName: "Laptop",
+			});
+			assert.deepEqual(orphansOf(plan.localWrites.get("core-plugin-data/flashcards/flashcards.json")!.toString("utf8")), []);
+			assert.deepEqual(orphansOf(plan.remoteWrites.get("core-plugin-data/flashcards/flashcards.json")!.toString("utf8")), []);
+		});
+
+		it("keeps a reviewed card in its deck without resurrecting unreviewed deleted siblings when the whole deck was deleted", () => {
+			const base = fcStore(
+				[
+					{ id: "d1", name: "Calculus", newLimit: 20, propositionIds: ["p1", "p2"] },
+					{ id: "d2", name: "Algebra", newLimit: 20, propositionIds: ["p3"] },
+				],
+				{ p1: card("p1"), p2: card("p2"), p3: card("p3") },
+			);
+			const deletedDeck = fcStore(
+				[{ id: "d2", name: "Algebra", newLimit: 20, propositionIds: ["p3"] }],
+				{ p3: card("p3") },
+				[],
+				2,
+			);
+			const reviewed = fcStore(
+				[
+					{ id: "d1", name: "Calculus", newLimit: 20, propositionIds: ["p1", "p2"] },
+					{ id: "d2", name: "Algebra", newLimit: 20, propositionIds: ["p3"] },
+				],
+				{ p1: card("p1", reviewedSched, 2), p2: card("p2"), p3: card("p3") },
+				[{ id: "rev-p1", at: 1_764_065_000_000, propositionId: "p1", cueId: "p1-c1", deckIds: ["d1"], rating: 3, after: reviewedSched }],
+				2,
+			);
+			for (const [local, remote] of [[deletedDeck, reviewed], [reviewed, deletedDeck]] as const) {
+				const merged = mergeFlashcardsJson(base, local, remote);
+				assert.deepEqual(orphansOf(merged.localResult), []);
+				assert.deepEqual(orphansOf(merged.portableResult), []);
+				const out = JSON.parse(merged.portableResult);
+				assert.ok(out.propositions.p1, "reviewed card survives");
+				assert.equal(out.propositions.p2, undefined, "unreviewed card stays deleted");
+				assert.equal(out.reviews.length, 1);
+			}
+			const plan = planThreeWaySync({
+				base: new Map([["core-plugin-data/flashcards/flashcards.json", Buffer.from(base)]]),
+				local: new Map([["core-plugin-data/flashcards/flashcards.json", Buffer.from(deletedDeck)]]),
+				remote: new Map([["core-plugin-data/flashcards/flashcards.json", Buffer.from(reviewed)]]),
+				deviceName: "Laptop",
+			});
+			assert.deepEqual(orphansOf(plan.localWrites.get("core-plugin-data/flashcards/flashcards.json")!.toString("utf8")), []);
+			assert.deepEqual(orphansOf(plan.remoteWrites.get("core-plugin-data/flashcards/flashcards.json")!.toString("utf8")), []);
+		});
+	});
+
+	describe("graph node deletion vs link-append lines", () => {
+		const n1Create = JSON.stringify({ id: "n_1", name: "Chain rule", statement: "Original statement", aliases: [], createdAt: "2026-11-20T10:00:00.000Z", provenance: [{ chatId: "chat_1", messageId: "m1" }] });
+		const n1Link = JSON.stringify({ id: "n_1", name: "Nested derivative", statement: "Link statement", aliases: ["peeling"], createdAt: "2026-11-24T09:00:00.000Z", provenance: [{ chatId: "chat_2", messageId: "m7" }] });
+		const n2Create = JSON.stringify({ id: "n_2", name: "Product rule", statement: "f'g + fg'", aliases: [], createdAt: "2026-11-20T10:05:00.000Z", provenance: [{ chatId: "chat_1", messageId: "m2" }] });
+
+		it("keeps a deleted node deleted even when the other device appended a link line for its id", () => {
+			const base = `${n1Create}\n${n2Create}\n`;
+			const deleted = `${n2Create}\n`;
+			const linked = `${n1Create}\n${n2Create}\n${n1Link}\n`;
+			for (const [local, remote] of [[deleted, linked], [linked, deleted]] as const) {
+				const merged = mergeGraphLedger(base, local, remote);
+				const rows = merged.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { id: string });
+				assert.deepEqual(rows.map((r) => r.id), ["n_2"]);
+			}
+		});
+
+		it("keeps original node identity when a surviving create line had a deleted chat stripped", () => {
+			const n1Stripped = JSON.stringify({ id: "n_1", name: "Chain rule", statement: "Original statement", aliases: [], createdAt: "2026-11-20T10:00:00.000Z", provenance: [] });
+			const base = `${n1Create}\n${n2Create}\n`;
+			const stripped = `${n1Stripped}\n${n2Create}\n`;
+			const linked = `${n1Create}\n${n2Create}\n${n1Link}\n`;
+			for (const [local, remote] of [[stripped, linked], [linked, stripped]] as const) {
+				const merged = mergeGraphLedger(base, local, remote);
+				const n1Lines = merged.trim().split("\n").map((l) => JSON.parse(l) as { id: string; name: string }).filter((r) => r.id === "n_1");
+				assert.equal(n1Lines.length, 2);
+				assert.equal(n1Lines[0]!.name, "Chain rule");
+			}
+		});
 	});
 });
