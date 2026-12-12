@@ -1,6 +1,6 @@
 {
 	"name": "learnharness-github-sync",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"private": true,
 	"type": "module",
 	"description": "Zero-CLI cross-device sync for LearnHarness over GitHub REST Git Data API.",
