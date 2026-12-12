@@ -887,6 +887,95 @@ describe("3-device chaos simulator", () => {
 		}
 	});
 
+	// Found by Max Blazhin (pluxury-mp4) in PR #1.
+	it("drops one ahead check that finishes after the device switched repos", async () => {
+		const server = createFakeGitHubServer();
+		server.seedRepo("alice", "repo-a");
+		server.seedRepo("alice", "repo-b");
+		let pauseNextRepoARead = false;
+		let reached!: () => void;
+		const reachedRead = new Promise<void>((resolve) => { reached = resolve; });
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => { release = resolve; });
+		const laptop = makeDevice("Laptop", server, {
+			wrapFetch: (inner) => async (url, init) => {
+				if (pauseNextRepoARead && String(url).includes("/repos/alice/repo-a/git/ref/heads/")) {
+					pauseNextRepoARead = false;
+					reached();
+					await released;
+				}
+				return inner(url, init);
+			},
+		});
+		const desktop = makeDevice("Desktop", server);
+		try {
+			await laptop.ctrl.connectPat("github_pat_laptop");
+			await laptop.ctrl.linkExistingRepo("alice/repo-a");
+			assert.equal(laptop.ctrl.getStatus().remoteAhead, false, "setup: repo A is empty");
+
+			pauseNextRepoARead = true;
+			const check = laptop.ctrl.checkRemoteAhead();
+			await reachedRead;
+
+			// While the check waits on GitHub: another device pushes to repo A, and the laptop moves to repo B.
+			await desktop.ctrl.connectPat("github_pat_desktop");
+			await desktop.ctrl.linkExistingRepo("alice/repo-a");
+			desktop.write("chats/c1.json", JSON.stringify({ id: "c1", title: "T", messages: [] }));
+			assert.equal((await desktop.ctrl.sync()).status, "synced");
+			laptop.ctrl.disconnect();
+			await laptop.ctrl.connectPat("github_pat_laptop");
+			await laptop.ctrl.linkExistingRepo("alice/repo-b");
+
+			release();
+			await check;
+			const status = laptop.ctrl.getStatus();
+			assert.equal(status.repo?.repo, "repo-b");
+			assert.equal(status.remoteAhead, false, "repo A's new commit must not mark repo B as ahead");
+			assert.equal(status.remoteEtag, null, "repo A's ETag must not be saved for repo B");
+		} finally {
+			release();
+			laptop.cleanup();
+			desktop.cleanup();
+		}
+	});
+
+	it("keeps one new token valid when the ahead check of the old token comes back 401", async () => {
+		const server = createFakeGitHubServer();
+		let pauseNextRead = false;
+		let reached!: () => void;
+		const reachedRead = new Promise<void>((resolve) => { reached = resolve; });
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => { release = resolve; });
+		const laptop = makeDevice("Laptop", server, {
+			wrapFetch: (inner) => async (url, init) => {
+				if (pauseNextRead && String(url).includes("/git/ref/heads/")) {
+					pauseNextRead = false;
+					reached();
+					await released;
+					return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401, headers: { "Content-Type": "application/json" } });
+				}
+				return inner(url, init);
+			},
+		});
+		try {
+			await laptop.ctrl.connectPat("github_pat_old");
+			await laptop.ctrl.createAndLinkRepo("learnharness-data");
+			laptop.write("chats/c1.json", JSON.stringify({ id: "c1", title: "T", messages: [] }));
+			assert.equal((await laptop.ctrl.sync()).status, "synced");
+
+			pauseNextRead = true;
+			const check = laptop.ctrl.checkRemoteAhead();
+			await reachedRead;
+			await laptop.ctrl.connectPat("github_pat_new");
+			release();
+			await check;
+			assert.equal(laptop.ctrl.getStatus().tokenInvalid, false, "the old token's 401 must not mark the new token dead");
+		} finally {
+			release();
+			laptop.cleanup();
+		}
+	});
+
 	it("never overwrites a peer's push made during an encryption switch", async () => {
 		const server = createFakeGitHubServer();
 		const devA = makeDevice("DevA", server);

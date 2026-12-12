@@ -1984,7 +1984,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 			const head = await gh.checkRefHead(before.repo.owner, before.repo.repo, before.repo.branch, before.remoteEtag ?? undefined, signal);
 			if (head.status === "unchanged") return { ahead: readState().remoteAhead };
 			const after = readState();
-			if (running || after.remoteHeadSha !== before.remoteHeadSha) {
+			// The answer describes the repo this check started on. A switch while it waited makes it stale.
+			if (running || after.remoteHeadSha !== before.remoteHeadSha || !after.repo || repoKeyOf(after.repo) !== repoKeyOf(before.repo)) {
 				return { ahead: after.remoteAhead };
 			}
 			const ahead = head.status === "head" && Boolean(head.commitSha) && head.commitSha !== after.remoteHeadSha;
@@ -1993,7 +1994,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 			writeState(ahead ? { remoteAhead: true } : { remoteEtag: head.etag ?? null, remoteAhead: false });
 			return { ahead };
 		} catch (error) {
-			if (error instanceof GitHubApiError && error.kind === "unauthorized") {
+			// Only the token this check used is dead: one replaced while it waited may work.
+			if (error instanceof GitHubApiError && error.kind === "unauthorized" && readCreds().token === creds.token) {
 				writeState({ tokenInvalid: true, lastError: error.message });
 			}
 			return { ahead: readState().remoteAhead };
