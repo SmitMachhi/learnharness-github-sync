@@ -1389,7 +1389,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 				if (head.status === "empty" && loadedBase.meta.commitSha) {
 					// This device has synced here before, so an empty answer means GitHub lost the branch.
 					// It never means "everything was deleted": planning from it would delete every local file.
-					throw new Error(`The sync branch is gone from ${repo.owner}/${repo.repo}. Your files here are untouched. To push them again, click Disconnect GitHub in Settings, then connect and link the repository.`);
+					throw new Error(`The sync branch is gone from ${repo.owner}/${repo.repo}. Your files here are untouched. To push them again, click Disconnect in Settings → GitHub Sync, then sign in and link the repo again.`);
 				}
 				if (hasPendingPush) loadedBase = await settlePendingPush(repo, gh, loadedBase, head, signal);
 

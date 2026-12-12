@@ -1613,6 +1613,8 @@ describe("3-device chaos simulator", () => {
 				assertNothingLost(dev);
 				assert.equal(server.headFiles("alice", "recreated").size, 0, "nothing is pushed into the new repository");
 				assert.match(dev.ctrl.getStatus().lastError ?? "", /sync branch is gone/);
+				// Names the real button, which is labeled "Disconnect".
+				assert.match(dev.ctrl.getStatus().lastError ?? "", /click Disconnect in Settings/);
 				// Syncing again says the same thing and still changes nothing.
 				await assert.rejects(() => dev.ctrl.sync(), /sync branch is gone/);
 				assertNothingLost(dev);
