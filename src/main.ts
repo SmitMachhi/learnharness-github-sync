@@ -21,9 +21,42 @@ import { actionReloads, needsReload, nextWaitMark, syncActionName, type WaitMark
 const SYNC_ICON =
 	'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
 const PAT_CREATE_URL = "https://github.com/settings/personal-access-tokens/new";
-const RESTART_NOTE = "Flashcards or plugin settings from your other computer are saved here. Restart LearnHarness to see them. You can keep studying until then; nothing gets lost.";
-const ENC_HONEST_NOTE = "File contents are encrypted on this device before upload (file paths and sizes remain visible on GitHub).";
-const PLAINTEXT_HISTORY_WARNING = "Earlier plain-text uploads stay in GitHub history. To remove them, make one new repository, or delete and recreate this one.";
+const RESTART_NOTE = "Flashcards and plugin settings from your other computer will show after you restart LearnHarness.";
+const ENC_HONEST_NOTE = "File names will stay visible on GitHub.";
+const ENC_FORGET_NOTE = "Forget the passphrase and nobody will be able to open the GitHub copy.";
+const PLAINTEXT_HISTORY_WARNING = "Older uploads will stay readable in this repo's GitHub history. A new repo will start clean.";
+
+const ICONS = {
+	github: '<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
+	clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+	cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+	monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+	chats: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+	graph: '<circle cx="12" cy="4.5" r="2.5"/><path d="m10.2 6.3-3.9 3.9"/><circle cx="4.5" cy="12" r="2.5"/><path d="M7 12h10"/><circle cx="19.5" cy="12" r="2.5"/><path d="m13.8 17.7 3.9-3.9"/><circle cx="12" cy="19.5" r="2.5"/>',
+	cards: '<rect width="16" height="12" x="6" y="8" rx="2"/><path d="M2 14V6a2 2 0 0 1 2-2h12"/>',
+	prompts: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+	themes: '<circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2a10 10 0 0 0 0 20c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.97 6.01 17.46 2 12 2z"/>',
+	key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>',
+	models: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+	folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+	lock: '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+	unlock: '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+} as const;
+
+/** One small line icon. The shapes are constants above, never user text. */
+function icon(name: keyof typeof ICONS, className = "lh-sync-icon"): HTMLSpanElement {
+	const span = el("span", className);
+	span.setAttribute("aria-hidden", "true");
+	span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+	return span;
+}
+
+/** Icon plus one short word, used to show what syncs and what stays. */
+function chip(name: keyof typeof ICONS, label: string): HTMLSpanElement {
+	const node = el("span", "lh-sync-chip");
+	node.append(icon(name), label);
+	return node;
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
 	tag: K,
@@ -36,10 +69,28 @@ function el<K extends keyof HTMLElementTagNameMap>(
 	return node;
 }
 
+function scopeRow(iconName: keyof typeof ICONS, label: string, chips: HTMLElement[]): HTMLDivElement {
+	const row = el("div", "lh-sync-scope");
+	const head = el("span", "lh-sync-scope-label");
+	head.append(icon(iconName), label);
+	const list = el("div", "lh-sync-chips");
+	list.append(...chips);
+	row.append(head, list);
+	return row;
+}
+
+function encHeading(on: boolean): HTMLHeadingElement {
+	const h = el("h4", `lh-sync-h4 lh-sync-enc-head${on ? " is-on" : ""}`);
+	h.append(icon(on ? "lock" : "unlock"), on ? "Encryption on" : "Encryption off");
+	return h;
+}
+
 function formatTime(iso: string | null): string {
 	if (!iso) return "Never";
 	const date = new Date(iso);
-	return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+	if (Number.isNaN(date.getTime())) return iso;
+	const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+	return date.toDateString() === new Date().toDateString() ? time : `${date.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
 }
 
 function extractDraftText(input: PluginSubmission): string {
@@ -517,14 +568,16 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			return { ok: true, passphrase: pass };
 		}
 
-		function renderStatusCard(s: PublicSyncStatus, childSignal: AbortSignal): HTMLElement {
+		function renderStatusCard(s: PublicSyncStatus, childSignal: AbortSignal): HTMLElement | null {
 			const card = el("div", "lh-sync-card");
-			const header = el("div", "lh-sync-header");
-			header.append(el("strong", undefined, s.connected ? `Connected as @${s.userLogin ?? "GitHub"}` : "GitHub Sync"));
-			const badgeSlot = el("div");
-			header.append(badgeSlot);
-			card.append(header);
-			ctx.ui.mountBadge(
+			// Before sign-in the page title already says GitHub Sync; the card only carries messages.
+			if (s.connected || s.repo) {
+				const header = el("div", "lh-sync-header");
+				header.append(el("strong", undefined, s.connected ? `Connected as @${s.userLogin ?? "GitHub"}` : "GitHub Sync"));
+				const badgeSlot = el("div");
+				header.append(badgeSlot);
+				card.append(header);
+				ctx.ui.mountBadge(
 				badgeSlot,
 				{
 					text: s.busy
@@ -542,10 +595,22 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 											: "Setup needed",
 				},
 				{ signal: childSignal },
-			);
+				);
+			}
 
 			if (s.repo) {
-				card.append(el("p", "lh-sync-muted", `${s.repo.owner}/${s.repo.repo} · Last synced: ${formatTime(s.lastSyncAt)}`));
+				const meta = el("p", "lh-sync-meta");
+				const repoLink = el("a", "lh-sync-link", `${s.repo.owner}/${s.repo.repo}`);
+				repoLink.href = `https://github.com/${s.repo.owner}/${s.repo.repo}`;
+				repoLink.target = "_blank";
+				repoLink.rel = "noreferrer";
+				const repoPart = el("span");
+				repoPart.append(icon("github"), repoLink);
+				const timePart = el("span");
+				timePart.title = "Last synced";
+				timePart.append(icon("clock"), formatTime(s.lastSyncAt));
+				meta.append(repoPart, timePart);
+				card.append(meta);
 			}
 
 			if (needsReload(s, loadedAt)) {
@@ -621,7 +686,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			if (primaryMsg) {
 				card.append(el("p", primaryKind === "err" ? "lh-sync-err" : primaryKind === "warn" ? "lh-sync-warn" : "lh-sync-ok", primaryMsg));
 			}
-			return card;
+			return card.children.length > 0 ? card : null;
 		}
 
 		function mountPatForm(parent: HTMLElement, primary: boolean, childSignal: AbortSignal, opts: { replacing?: boolean } = {}) {
@@ -673,7 +738,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					? s.pendingDeviceFlow.verificationUri
 					: "https://github.com/login/device";
 				parent.append(
-					el("p", "lh-sync-muted", "Enter this code on GitHub to finish connecting:"),
+					el("p", "lh-sync-muted", "Enter this code on GitHub:"),
 					el("div", "lh-sync-code", code),
 				);
 				const flowRow = el("div", "lh-sync-row");
@@ -727,11 +792,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			const authCard = el("div", "lh-sync-card");
 			authCard.append(
 				el("h4", "lh-sync-h4", "Connect GitHub"),
-				el(
-					"div",
-					"lh-sync-scope-note",
-					"Synced: chats, knowledge graph, flashcards, prompts, and themes.\nStays only on this device: API keys, model choices, and local folders.",
-				),
+				scopeRow("cloud", "Syncs", [chip("chats", "Chats"), chip("graph", "Graph"), chip("cards", "Flashcards"), chip("prompts", "Prompts"), chip("themes", "Themes")]),
+				scopeRow("monitor", "Stays here", [chip("key", "API keys"), chip("models", "Models"), chip("folder", "Folders")]),
 			);
 
 			if (s.pendingDeviceFlow) {
@@ -740,7 +802,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 					? s.pendingDeviceFlow.verificationUri
 					: "https://github.com/login/device";
 				authCard.append(
-					el("p", "lh-sync-muted", "Enter this code on GitHub to finish connecting:"),
+					el("p", "lh-sync-muted", "Enter this code on GitHub:"),
 					el("div", "lh-sync-code", code),
 				);
 				const flowRow = el("div", "lh-sync-row");
@@ -787,7 +849,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						}
 					},
 				}, { signal: childSignal });
-				authCard.append(el("p", "lh-sync-muted", "GitHub asks for access to your repositories. Sync only uses one."));
+				authCard.append(el("p", "lh-sync-muted", "GitHub will ask for access to your repositories. Sync will only use one."));
 
 				const patDetails = el("details", "lh-sync-details");
 				patDetails.open = openDetails.pat;
@@ -835,18 +897,18 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			const encDetails = el("details", "lh-sync-details");
 			encDetails.open = openDetails.initEnc;
 			encDetails.addEventListener("toggle", () => { openDetails.initEnc = encDetails.open; });
-			encDetails.append(el("summary", "lh-sync-summary", "Encrypt before first upload (optional)"));
+			encDetails.append(el("summary", "lh-sync-summary", "Encrypt first (optional)"));
 			const encBody = el("div", "lh-sync-details-body");
 			encBody.append(
-				el("p", "lh-sync-muted", `Set a passphrase now so plaintext never touches GitHub history. ${ENC_HONEST_NOTE}`),
+				el("p", "lh-sync-muted", `${ENC_HONEST_NOTE} ${ENC_FORGET_NOTE}`),
 			);
 			const initPass = el("input", "lh-sync-input");
 			initPass.type = "password";
-			initPass.placeholder = "Passphrase (at least 8 characters)";
+			initPass.placeholder = "Passphrase, 8+ characters";
 			bindDraft(initPass, "initEncPass", "initEncPass");
 			const initConfirm = el("input", "lh-sync-input");
 			initConfirm.type = "password";
-			initConfirm.placeholder = "Confirm passphrase";
+			initConfirm.placeholder = "Repeat passphrase";
 			bindDraft(initConfirm, "initEncConfirm", "initEncConfirm");
 			encBody.append(initPass, initConfirm);
 			encDetails.append(encBody);
@@ -859,7 +921,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 
 			const mountCreateForm = (target: HTMLElement, primary: boolean) => {
 				if (primary) {
-					target.append(el("p", "lh-sync-muted", "LearnHarness will create a private repository on your GitHub account and upload your current study data."));
+					target.append(el("p", "lh-sync-muted", "This will create one private repo on your GitHub and upload your study data."));
 				}
 				const createName = el("input", "lh-sync-input");
 				createName.placeholder = "Private repository name";
@@ -869,7 +931,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				const createSlot = el("div", "lh-sync-row");
 				target.append(createSlot);
 				ctx.ui.mountButton(createSlot, {
-					label: "Create private repo & start syncing",
+					label: "Create repo and sync",
 					variant: primary ? "default" : "outline",
 					disabled: s.busy,
 					onClick: async () => {
@@ -1069,9 +1131,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						key: "autoSync",
 						type: "toggle",
 						label: "Automatic sync",
-						description: s.hostHooksAvailable
-							? "Sync automatically in the background on launch, when idle, and on quit."
-							: "Sync changes automatically in the background.",
+						description: s.hostHooksAvailable ? "Will sync on launch, when idle and on quit." : undefined,
 						value: s.autoSync,
 						onChange: async (enabled) => {
 							try {
@@ -1086,7 +1146,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						key: "deviceName",
 						type: "text",
 						label: "Device name",
-						description: "Used to label copies if two devices answer the same lesson at once.",
+						description: "Will label the copy when two computers change the same lesson.",
 						value: s.deviceName,
 						onChange: async (name) => {
 							try {
@@ -1135,13 +1195,13 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 			if (!s.encryptionLocked) {
 				const encCard = el("div", "lh-sync-card");
 				encCard.append(
-					el("h4", "lh-sync-h4", "End-to-end encryption"),
+					encHeading(s.encryptionEnabled),
 					el(
 						"p",
 						"lh-sync-muted",
 						s.encryptionEnabled
-							? `Active (AES-256-GCM). ${ENC_HONEST_NOTE}`
-							: `${ENC_HONEST_NOTE} Save your passphrase safely. If forgotten, your GitHub backup cannot be decrypted.`,
+							? ENC_HONEST_NOTE
+							: `${ENC_HONEST_NOTE} ${ENC_FORGET_NOTE}`,
 					),
 				);
 				if (s.hadPlaintextCommits) {
@@ -1150,23 +1210,23 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				if (!s.encryptionEnabled) {
 					const passInput = el("input", "lh-sync-input");
 					passInput.type = "password";
-					passInput.placeholder = "Passphrase (at least 8 characters)";
+					passInput.placeholder = "Passphrase, 8+ characters";
 					bindDraft(passInput, "encPass", "encPass");
 					const confirmInput = el("input", "lh-sync-input");
 					confirmInput.type = "password";
-					confirmInput.placeholder = "Confirm passphrase";
+					confirmInput.placeholder = "Repeat passphrase";
 					bindDraft(confirmInput, "encConfirm", "encConfirm");
 					const encRow = el("div", "lh-sync-row");
 					const enableSlot = el("div");
 					encRow.append(enableSlot);
 					encCard.append(passInput, confirmInput, encRow);
 					ctx.ui.mountButton(enableSlot, {
-						label: "Enable encryption",
+						label: "Turn on encryption",
 						variant: "outline",
 						disabled: s.busy,
 						onClick: async () => {
 							if (passInput.value.length < 8) {
-								setFeedback("Choose an encryption passphrase of at least 8 characters.", "err");
+								setFeedback("Use 8 or more characters.", "err");
 								return;
 							}
 							if (passInput.value !== confirmInput.value) {
@@ -1178,7 +1238,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 								drafts.encPass = "";
 								drafts.encConfirm = "";
 								await refreshStatus();
-								setFeedback("Encryption enabled. Your synced backup is now encrypted.", "ok");
+								setFeedback("Encryption is on.", "ok");
 							} catch (err) {
 								setFeedback(err instanceof Error ? err.message : String(err), "err");
 							}
@@ -1190,7 +1250,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						const disableSlot = el("div");
 						encRow.append(disableSlot);
 						ctx.ui.mountButton(disableSlot, {
-							label: "Disable encryption",
+							label: "Turn off encryption",
 							variant: "outline",
 							disabled: s.busy,
 							onClick: () => {
@@ -1203,7 +1263,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						const cancelSlot = el("div");
 						encRow.append(confirmSlot, cancelSlot);
 						ctx.ui.mountButton(confirmSlot, {
-							label: "Confirm: switch to unencrypted",
+							label: "Yes, turn off",
 							variant: "destructive",
 							disabled: s.busy,
 							onClick: async () => {
@@ -1211,7 +1271,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 								try {
 									await ctx.call("set-encryption", { enabled: false });
 									await refreshStatus();
-									setFeedback("Encryption disabled. Your backup is now stored unencrypted.", "warn");
+									setFeedback("Encryption is off.", "warn");
 								} catch (err) {
 									setFeedback(err instanceof Error ? err.message : String(err), "err");
 								}
@@ -1233,15 +1293,15 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 
 			const footerCard = el("div", "lh-sync-card lh-sync-footer");
 			footerCard.append(
-				el("p", "lh-sync-muted", `Connected to ${s.repo!.owner}/${s.repo!.repo} as @${s.userLogin ?? "GitHub"}. Disconnecting only unlinks this device; your local learning data stays untouched.`),
+				el("p", "lh-sync-muted", "Disconnecting will keep everything on this computer."),
 			);
 			const footerRow = el("div", "lh-sync-row");
 			if (!confirmingDisconnect) {
 				const discSlot = el("div");
 				footerRow.append(discSlot);
 				ctx.ui.mountButton(discSlot, {
-					label: "Disconnect GitHub",
-					variant: "outline",
+					label: "Disconnect",
+					variant: "destructive",
 					disabled: s.busy,
 					onClick: () => {
 						confirmingDisconnect = true;
@@ -1253,7 +1313,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				const cancelSlot = el("div");
 				footerRow.append(confirmSlot, cancelSlot);
 				ctx.ui.mountButton(confirmSlot, {
-					label: "Confirm disconnect",
+					label: "Yes, disconnect",
 					variant: "destructive",
 					disabled: s.busy,
 					onClick: async () => {
@@ -1261,7 +1321,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						try {
 							await ctx.call("disconnect");
 							await refreshStatus();
-							setFeedback("Disconnected from GitHub. Your local learning data was not touched.", "ok");
+							setFeedback("Disconnected.", "ok");
 						} catch (err) {
 							setFeedback(err instanceof Error ? err.message : String(err), "err");
 						}
@@ -1277,7 +1337,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				}, { signal: childSignal });
 			}
 			footerCard.append(footerRow);
-			if (!s.tokenInvalid) {
+			if (!s.tokenInvalid && s.authMethod === "pat") {
 				const replaceDetails = el("details", "lh-sync-details");
 				replaceDetails.open = openDetails.replaceToken;
 				replaceDetails.addEventListener("toggle", () => { openDetails.replaceToken = replaceDetails.open; });
@@ -1346,7 +1406,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				return;
 			}
 
-			root.append(renderStatusCard(s, childSignal));
+			const statusCard = renderStatusCard(s, childSignal);
+			if (statusCard) root.append(statusCard);
 			if (!s.connected) root.append(renderAuthCard(s, childSignal));
 			else if (!s.repo) root.append(renderRepoCard(s, childSignal));
 			else renderConnectedCards(s, root, childSignal);

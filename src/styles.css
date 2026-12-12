@@ -96,6 +96,12 @@
 	margin-top: 0.25rem;
 }
 
+/* On reads green, in the app's own success color. Off keeps the app's gray. */
+.lh-sync-rows [role="switch"][aria-checked="true"] {
+	background-color: var(--lh-success);
+	border-color: var(--lh-success);
+}
+
 .lh-sync-input {
 	width: 100%;
 	padding: 0.45rem 0.65rem;
@@ -167,4 +173,79 @@
 	flex-direction: column;
 	gap: 0.35rem;
 	line-height: 1.45;
+}
+
+.lh-sync-icon {
+	display: inline-flex;
+	flex-shrink: 0;
+	width: 14px;
+	height: 14px;
+}
+
+.lh-sync-icon svg {
+	width: 100%;
+	height: 100%;
+}
+
+.lh-sync-meta {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.4rem 1rem;
+	margin: 0.4rem 0 0;
+	font-size: 0.8rem;
+	color: var(--muted-foreground);
+}
+
+.lh-sync-meta > span {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+}
+
+.lh-sync-scope {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem 0.75rem;
+	margin-top: 0.6rem;
+}
+
+.lh-sync-scope-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+	width: 6.5rem;
+	font-size: 0.75rem;
+	color: var(--muted-foreground);
+}
+
+.lh-sync-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.35rem;
+}
+
+.lh-sync-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3rem;
+	padding: 0.2rem 0.5rem;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	font-size: 0.75rem;
+}
+
+.lh-sync-enc-head {
+	display: flex;
+	align-items: center;
+	gap: 0.45rem;
+	color: var(--muted-foreground);
+}
+
+.lh-sync-enc-head.is-on {
+	color: var(--lh-success);
+}
+
+.lh-sync-scope + .lh-sync-scope {
+	margin-bottom: 0.9rem;
 }

@@ -221,6 +221,8 @@ class MiniElement extends MiniNode {
 	href = "";
 	target = "";
 	rel = "";
+	title = "";
+	attributes: Record<string, string> = {};
 	private _text = "";
 	private _onClick?: () => void | Promise<void>;
 	constructor(tag: string) {
@@ -234,6 +236,9 @@ class MiniElement extends MiniNode {
 	set textContent(v: string) {
 		this.children = [];
 		this._text = v;
+	}
+	setAttribute(name: string, value: string) {
+		this.attributes[name] = value;
 	}
 	set innerHTML(v: string) {
 		if (v === "") {
@@ -459,7 +464,7 @@ describe("Settings UI for C06 and C04", () => {
 
 		assert.equal(repo.commits.size, 0, "nothing uploaded on connect");
 		assert.equal(ui.inputByField("existingRepo")?.value, "alice/learnharness-data", "suggested repo filled in");
-		assert.ok(ui.allText().includes("Encrypt before first upload (optional)"), "encryption option is shown");
+		assert.ok(ui.allText().includes("Encrypt first (optional)"), "encryption option is shown");
 		assert.ok(ui.button("Link & sync"), "Link & sync button sits next to encryption option");
 
 		ui.inputByField("initEncPass")!.typeText("correct horse battery");
@@ -641,7 +646,7 @@ describe("Settings UI sidebar label on create-repo", () => {
 		await ui.button("Connect with token")!.click();
 
 		appBusy = true;
-		await ui.button("Create private repo & start syncing")!.click();
+		await ui.button("Create repo and sync")!.click();
 		assert.equal(ui.sidebarLabel(), "Sync queued");
 	});
 });
@@ -671,7 +676,7 @@ describe("Settings UI for C26: creating a repo with a token that lacks permissio
 		ui.inputByField("pat")!.typeText("github_pat_single_repo");
 		await ui.button("Connect with token")!.click();
 
-		await ui.button("Create private repo & start syncing")!.click();
+		await ui.button("Create repo and sync")!.click();
 
 		const errs = ui.texts("lh-sync-err");
 		assert.equal(errs.length, 1, "one error message shown");
@@ -689,7 +694,7 @@ describe("Settings UI for C26: creating a repo with a token that lacks permissio
 
 describe("Settings UI for C44: plain-text history warning around encryption", () => {
 	function warnsPlaintextStaysInHistory(line: string): boolean {
-		return /\bearlier\b/i.test(line)
+		return /\b(earlier|older)\b/i.test(line)
 			&& /(plain-?text|uploads?|history)/i.test(line)
 			&& /\bstay\b/i.test(line)
 			&& /(new repo|delete and recreate)/i.test(line);
@@ -715,9 +720,9 @@ describe("Settings UI for C44: plain-text history warning around encryption", ()
 
 		ui.inputByField("encPass")!.typeText("correct-horse-battery");
 		ui.inputByField("encConfirm")!.typeText("correct-horse-battery");
-		await ui.button("Enable encryption")!.click();
+		await ui.button("Turn on encryption")!.click();
 
-		assert.match(ui.allText(), /Encryption enabled/);
+		assert.match(ui.allText(), /Encryption is on/);
 		assert.ok(
 			ui.texts("lh-sync-warn").some(warnsPlaintextStaysInHistory),
 			`expected warning next to encryption after enabling, got: ${JSON.stringify(ui.texts("lh-sync-warn"))}`,
@@ -790,9 +795,9 @@ describe("Settings UI for C44: plain-text history warning around encryption", ()
 
 		ui.inputByField("encPass")!.typeText("correct-horse-battery");
 		ui.inputByField("encConfirm")!.typeText("correct-horse-battery");
-		await ui.button("Enable encryption")!.click();
+		await ui.button("Turn on encryption")!.click();
 
-		assert.match(ui.allText(), /Encryption enabled/);
+		assert.match(ui.allText(), /Encryption is on/);
 		assert.equal(
 			ui.texts("lh-sync-warn").some(warnsPlaintextStaysInHistory),
 			false,

@@ -48,4 +48,6 @@ jobs:
         run: |
           version="v$(node -p 'require("./manifest.json").version')"
           [[ "$GITHUB_REF_NAME" == "$version" ]] || { echo "Tag $GITHUB_REF_NAME does not match manifest $version"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" release/*.zip --verify-tag --title "GitHub Sync $GITHUB_REF_NAME" --generate-notes
+          notes=()
+          [[ -f "release-notes/$GITHUB_REF_NAME.md" ]] && notes=(--notes-file "release-notes/$GITHUB_REF_NAME.md")
+          gh release create "$GITHUB_REF_NAME" release/*.zip --verify-tag --title "GitHub Sync $GITHUB_REF_NAME" "${notes[@]}" --generate-notes
