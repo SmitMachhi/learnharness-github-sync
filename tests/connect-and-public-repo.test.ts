@@ -476,6 +476,24 @@ describe("Settings UI for C06 and C04", () => {
 		assert.equal(blobs.some((b) => b.includes(Buffer.from("PRIVATE-C06-UI-NOTE"))), false, "no plaintext uploaded");
 	});
 
+	it("drops the Code copied hint when sign-in finishes through a status update", async () => {
+		const server = createFakeGitHub();
+		const ui = await mountPluginUi(server);
+		cleanups.push(() => ui.cleanup());
+
+		await ui.button("Sign in with GitHub")!.click();
+		await new Promise((r) => setTimeout(r, 15));
+		await ui.button("Copy code & open GitHub")!.click();
+		assert.match(ui.allText(), /Code copied/);
+
+		// The backend finishes the sign-in and pushes the new status before the frontend poll tick returns.
+		await ui.callBackend("device-poll");
+		await new Promise((r) => setTimeout(r, 15));
+
+		assert.match(ui.allText(), /Connected as @/);
+		assert.doesNotMatch(ui.allText(), /Code copied/);
+	});
+
 	it("C04: warns once before linking a public repo, syncs only after Continue anyway, and remembers the choice", async () => {
 		const server = createFakeGitHub();
 		const repo = server.seedRepo("alice", "learnharness-data", false);

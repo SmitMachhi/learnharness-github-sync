@@ -995,7 +995,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 
 			const mountLinkForm = (target: HTMLElement, primary: boolean) => {
 				if (primary) {
-					target.append(el("p", "lh-sync-muted", "Enter the private GitHub repository your token can access (empty or already used by LearnHarness)."));
+					target.append(el("p", "lh-sync-muted", s.suggestedRepo
+						? "This will link your LearnHarness repo and download your study data."
+						: "Enter one private repo that is empty or already used by LearnHarness."));
 				}
 				const existingInput = el("input", "lh-sync-input");
 				existingInput.placeholder = `${s.userLogin ?? "owner"}/learnharness-data`;
@@ -1367,6 +1369,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				startDevicePolling(s.pendingDeviceFlow.interval);
 			} else if (!s?.pendingDeviceFlow && pollActive) {
 				stopPoll();
+				// The status update can end the sign-in before the poll tick sees it. Drop the "Code copied" hint.
+				if (s?.connected && feedbackKind === "ok") feedback = "";
 			}
 
 			if (!s || !s.connected || s.repo) {
