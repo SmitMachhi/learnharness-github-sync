@@ -66,7 +66,8 @@ function createFakeGitHubServer() {
 		});
 	}
 
-	function seedRepo(owner: string, name: string, files: Record<string, string | Buffer> = {}, branch = "main") {
+	/** Omit files for a repo with no branch; pass {} for a commit with an empty tree. */
+	function seedRepo(owner: string, name: string, files?: Record<string, string | Buffer>, branch = "main") {
 		const repo: FakeRepo = {
 			owner,
 			name,
@@ -78,10 +79,9 @@ function createFakeGitHubServer() {
 			refs: new Map(),
 			etags: new Map(),
 		};
-		const entries = Object.entries(files);
-		if (entries.length > 0) {
+		if (files) {
 			const tree = new Map<string, string>();
-			for (const [rel, val] of entries) {
+			for (const [rel, val] of Object.entries(files)) {
 				const buf = Buffer.isBuffer(val) ? val : Buffer.from(val, "utf8");
 				const bSha = sha1(buf);
 				repo.blobs.set(bSha, buf);
@@ -1582,7 +1582,7 @@ describe("3-device chaos simulator", () => {
 		}
 	});
 
-	describe("when the sync branch is gone from GitHub", () => {
+	describe("when the GitHub sync branch is missing or empty", () => {
 		const LEARNER: Record<string, string> = {
 			"chats/c1.json": JSON.stringify({ id: "c1", title: "Linear Algebra", messages: [{ id: "m1", role: "user", content: "What is a basis?" }] }),
 			"graph/nodes.jsonl": '{"id":"n_basis"}\n',
@@ -1659,6 +1659,86 @@ describe("3-device chaos simulator", () => {
 				assert.equal(dev.ctrl.getStatus().encryptionEnabled, false);
 			} finally {
 				dev.cleanup();
+			}
+		});
+
+		it("refuses an empty tree at a present head before syncing or switching encryption on", async () => {
+			const server = createFakeGitHubServer();
+			const dev = await syncedDevice(server, "empty-head");
+			try {
+				await dev.ctrl.checkRemoteAhead(); // Cache the old valid head's ETag.
+				const repo = server.repos.get("alice/empty-head")!;
+				const syncedHead = repo.refs.get("main");
+				foreignCommit(server, "alice", "empty-head", {}, [...server.headFiles("alice", "empty-head").keys()]);
+				const emptyHead = repo.refs.get("main");
+				assert.ok(emptyHead && emptyHead !== syncedHead, "the branch still has a head");
+				assert.equal(server.headFiles("alice", "empty-head").size, 0);
+
+				await assert.rejects(() => dev.ctrl.sync(), /missing sync-manifest\.json/);
+				assertNothingLost(dev);
+				assert.equal(dev.ctrl.getStatus().remoteHeadSha, syncedHead);
+				server.resetTreeGets();
+				await assert.rejects(() => dev.ctrl.setEncryption({ enabled: true, passphrase: "my-strong-passphrase" }), /missing sync-manifest\.json/);
+				assert.equal(server.treeGets, 1, "the initial manifest check stops the encryption switch before its pre-pull");
+				assertNothingLost(dev);
+				assert.equal(repo.refs.get("main"), emptyHead, "no new remote commit");
+				assert.equal(dev.ctrl.getStatus().encryptionEnabled, false);
+			} finally {
+				dev.cleanup();
+			}
+		});
+
+		it("allows first upload into an existing empty tree, even after syncing with no local data", async () => {
+			const server = createFakeGitHubServer();
+			const repo = server.seedRepo("alice", "empty-first", {});
+			const dev = makeDevice("Dev", server);
+			try {
+				const emptyHead = repo.refs.get("main");
+				assert.ok(emptyHead);
+				await dev.ctrl.connectPat("tok");
+				await dev.ctrl.linkExistingRepo("alice/empty-first");
+				assert.equal((await dev.ctrl.sync()).status, "up-to-date");
+				assert.equal(repo.refs.get("main"), emptyHead);
+
+				for (const [rel, content] of Object.entries(LEARNER)) dev.write(rel, content);
+				assert.equal((await dev.ctrl.sync()).status, "synced");
+				const head = server.headFiles("alice", "empty-first");
+				assert.ok(head.has(SYNC_MANIFEST_PATH));
+				for (const rel of Object.keys(LEARNER)) assert.ok(head.has(rel), `${rel} was uploaded`);
+				assertNothingLost(dev);
+			} finally {
+				dev.cleanup();
+			}
+		});
+
+		it("still pulls genuine deletions when sync leaves only a valid manifest", async () => {
+			const server = createFakeGitHubServer();
+			const dev = await syncedDevice(server, "manifest-only");
+			const peer = makeDevice("Peer", server);
+			try {
+				await peer.ctrl.connectPat("tok_peer");
+				await peer.ctrl.linkExistingRepo("alice/manifest-only");
+				assert.equal((await peer.ctrl.sync()).status, "synced");
+				for (const rel of Object.keys(LEARNER)) peer.remove(rel);
+				assert.equal((await peer.ctrl.sync()).status, "synced");
+				assert.deepEqual([...server.headFiles("alice", "manifest-only").keys()], [SYNC_MANIFEST_PATH]);
+
+				assert.equal((await dev.ctrl.sync()).status, "synced");
+				for (const rel of Object.keys(LEARNER)) assert.equal(dev.read(rel), null, `${rel} was deleted`);
+				await dev.ctrl.checkRemoteAhead();
+				server.resetTreeGets();
+				assert.equal((await dev.ctrl.sync()).status, "up-to-date");
+				assert.equal(server.treeGets, 0, "an unchanged, validated manifest-only head still uses ETag");
+
+				dev.restartApp();
+				assert.equal((await dev.ctrl.sync()).status, "up-to-date");
+				assert.equal(server.treeGets, 1, "an empty saved base alone does not establish that its manifest was validated");
+				server.resetTreeGets();
+				assert.equal((await dev.ctrl.sync()).status, "up-to-date");
+				assert.equal(server.treeGets, 0, "the shortcut resumes once the manifest is validated again");
+			} finally {
+				dev.cleanup();
+				peer.cleanup();
 			}
 		});
 
@@ -3836,6 +3916,28 @@ describe("3-device chaos simulator", () => {
 			}
 		});
 
+		it("refuses a present empty tree without treating it as a valid switch to plaintext", async () => {
+			const server = createFakeGitHubServer();
+			const owner = makeDevice("Owner", server);
+			const peer = makeDevice("Peer", server);
+			try {
+				await owner.ctrl.connectPat("tok_owner");
+				await owner.ctrl.createAndLinkRepo("missing-encrypted-manifest", undefined, createEncryptionMeta(PASS));
+				assert.equal((await owner.ctrl.sync()).status, "synced");
+				await peer.ctrl.connectPat("tok_peer");
+				await peer.ctrl.linkExistingRepo("alice/missing-encrypted-manifest");
+				assert.equal(peer.ctrl.getStatus().encryptionLocked, true);
+
+				foreignCommit(server, "alice", "missing-encrypted-manifest", {}, [SYNC_MANIFEST_PATH]);
+				await assert.rejects(() => peer.ctrl.unlockEncryption(PASS), /missing sync-manifest\.json/);
+				assert.equal(peer.ctrl.getStatus().encryptionLocked, true);
+				assert.equal(peer.ctrl.getStatus().encryptionMismatch, false);
+			} finally {
+				owner.cleanup();
+				peer.cleanup();
+			}
+		});
+
 		it("still unlocks with the right passphrase and refuses the wrong one", async () => {
 			const server = createFakeGitHubServer();
 			const devA = makeDevice("DevA", server);
@@ -4446,21 +4548,23 @@ function failReaddirFor(blockedDir: string, code: string) {
 	};
 }
 
-/** Someone commits files with a git client on top of the sync repository's head. */
-function foreignCommit(server: ReturnType<typeof createFakeGitHubServer>, owner: string, name: string, extra: Record<string, string>): void {
+/** Someone edits or removes files with a git client on top of the sync repository's head. */
+function foreignCommit(server: ReturnType<typeof createFakeGitHubServer>, owner: string, name: string, extra: Record<string, string>, removed: readonly string[] = []): void {
 	const repo = server.repos.get(`${owner}/${name}`)!;
 	const branch = repo.defaultBranch;
 	const head = repo.refs.get(branch)!;
 	const tree = new Map(repo.trees.get(repo.commits.get(head)!.treeSha)!);
+	for (const rel of removed) tree.delete(rel);
 	for (const [rel, text] of Object.entries(extra)) {
 		const buf = Buffer.from(text, "utf8");
 		const blobSha = sha1(buf);
 		repo.blobs.set(blobSha, buf);
 		tree.set(rel, blobSha);
 	}
-	const treeSha = sha1(`foreign-tree-${head}-${JSON.stringify(extra)}`);
+	const changes = JSON.stringify({ extra, removed });
+	const treeSha = sha1(`foreign-tree-${head}-${changes}`);
 	repo.trees.set(treeSha, tree);
-	const commitSha = sha1(`foreign-commit-${head}-${JSON.stringify(extra)}`);
+	const commitSha = sha1(`foreign-commit-${head}-${changes}`);
 	repo.commits.set(commitSha, { treeSha, parents: [head], message: "edit from a git client" });
 	repo.refs.set(branch, commitSha);
 	repo.etags.set(branch, `"etag-${commitSha}"`);

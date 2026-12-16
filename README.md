@@ -114,6 +114,7 @@ Before your first upload, open **Encrypt first (optional)** and type your passph
 | --- | --- |
 | **LearnHarness is busy** | Let the lesson or job finish. Sync retries by itself. |
 | **The sync branch is gone from `<repo>`** | Click **Disconnect**, then sign in and link the repo again. GitHub Sync pushes this computer's files back up. |
+| **The sync branch in `<repo>` is missing `sync-manifest.json`** | Your local files are untouched. Restore the sync branch on GitHub and try again. |
 | **Could not read `<folder>`** | Nothing changed. Free the folder or fix its permissions, then click **Sync now**. |
 | **Enter your encryption passphrase** | Type it in **Settings → GitHub Sync** and click **Unlock & sync**. |
 | **Your GitHub sign-in ran out** or **Sign in again** | Click **Sign in with GitHub** again. |

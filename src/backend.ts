@@ -51,7 +51,7 @@ import {
 	type DeviceCodeStart,
 	type FetchLike,
 	type RefHeadCheck,
-	type RemoteTreeEntry,
+	type RemoteTreeSnapshot,
 } from "./github.ts";
 import {
 	assertCompatibleData,
@@ -891,27 +891,43 @@ export function createSyncController(deps: SyncControllerDeps) {
 		writeState({ encryptionEnabled: true, encryptionLocked: false, encryptionMismatch: false, lastError: null });
 	}
 
-	async function fetchManifest(
+	let validatedManifestHead: string | undefined;
+
+	function canBootstrapEmptyTree(state: SyncState, baseCommitSha: string | null): boolean {
+		return !baseCommitSha && !state.remoteHeadSha && !state.encryptionEnabled && !state.encryptionLocked;
+	}
+
+	async function validateTreeManifest(
 		gh: ReturnType<typeof clientFor>,
-		owner: string,
-		repoName: string,
-		entry: RemoteTreeEntry,
-		signal?: AbortSignal,
-	): Promise<SyncManifest> {
+		repo: SyncRepoConfig,
+		tree: RemoteTreeSnapshot,
+		options: { allowEmpty?: () => boolean; foreignMessage?: string; signal?: AbortSignal },
+	): Promise<SyncManifest | null> {
+		const entry = tree.entries.get(SYNC_MANIFEST_PATH);
+		if (!entry) {
+			const name = `${repo.owner}/${repo.repo}`;
+			if (isForeignRepo([...tree.entries.keys()])) {
+				throw new Error(options.foreignMessage ?? `Repository ${name} already has unrelated files and no ${SYNC_MANIFEST_PATH}. Choose an empty repo or one created by LearnHarness.`);
+			}
+			if (options.allowEmpty?.()) return null;
+			// Even a sync that deleted all user files would have left the manifest behind.
+			throw new Error(`The sync branch in ${name} is missing ${SYNC_MANIFEST_PATH}. Your files here are untouched. Restore the sync branch on GitHub and try again.`);
+		}
 		if (entry.size > MAX_BLOB_BYTES) {
 			throw new Error(`${SYNC_MANIFEST_PATH} on GitHub exceeds ${Math.round(MAX_BLOB_BYTES / (1024 * 1024))} MiB and cannot be read.`);
 		}
-		const blobs = await gh.fetchBlobs(owner, repoName, [{ path: SYNC_MANIFEST_PATH, sha: entry.sha }], signal);
-		return parseSyncManifest(blobs.get(SYNC_MANIFEST_PATH)!.toString("utf8"));
+		const blobs = await gh.fetchBlobs(repo.owner, repo.repo, [{ path: SYNC_MANIFEST_PATH, sha: entry.sha }], options.signal);
+		const manifest = parseSyncManifest(blobs.get(SYNC_MANIFEST_PATH)!.toString("utf8"));
+		assertCompatibleManifest(manifest, localSupportedFormats());
+		validatedManifestHead = tree.commitSha;
+		return manifest;
 	}
 
-	/** The manifest GitHub holds at the branch head, or null when the branch is empty or has none. */
-	async function remoteManifestAt(gh: ReturnType<typeof clientFor>, repo: SyncRepoConfig, head: RefHeadCheck, signal?: AbortSignal): Promise<SyncManifest | null> {
+	/** Read and validate the manifest before deciding what encryption action is possible. */
+	async function remoteManifestAt(gh: ReturnType<typeof clientFor>, repo: SyncRepoConfig, head: RefHeadCheck, signal?: AbortSignal, allowEmpty?: () => boolean): Promise<SyncManifest | null> {
 		if (head.status !== "head" || !head.commitSha) return null;
 		const tree = await gh.fetchTree(repo.owner, repo.repo, head.commitSha, signal);
-		const manifestEntry = tree.entries.get(SYNC_MANIFEST_PATH);
-		if (!manifestEntry) return null;
-		return fetchManifest(gh, repo.owner, repo.repo, manifestEntry, signal);
+		return validateTreeManifest(gh, repo, tree, { signal, allowEmpty });
 	}
 
 	/** There is nothing to unlock: GitHub holds no encryption now. The learner decides what to do next. */
@@ -1375,6 +1391,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 					loadedBase.meta.commitSha === state.remoteHeadSha &&
 					// A 304 only says nothing is new if the base is GitHub's tree. Bases from older versions are not known to be.
 					loadedBase.meta.matchesRemote === true &&
+					// Older syncs could save a manifestless empty tree as the base, but never a nonempty one.
+					(loadedBase.files.size > 0 || loadedBase.meta.commitSha === validatedManifestHead) &&
 					!hasPendingPush &&
 					Boolean(state.remoteEtag) &&
 					!state.encryptionLocked &&
@@ -1401,7 +1419,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 				let parentSha: string | undefined;
 				let baseTreeSha: string | undefined;
 
-				if (head.status === "unchanged" && loadedBase.meta.commitSha) {
+				if (head.status === "unchanged" && canUseEtag && loadedBase.meta.commitSha) {
 					// 0-quota ETag short-circuit: remote tree matches our verified base snapshot verbatim.
 					parentSha = loadedBase.meta.commitSha;
 					remoteFiles = new Map(loadedBase.files);
@@ -1426,15 +1444,10 @@ export function createSyncController(deps: SyncControllerDeps) {
 					}
 					const tree = await gh.fetchTree(repo.owner, repo.repo, head.commitSha, signal);
 					baseTreeSha = tree.treeSha;
-					const remotePaths = [...tree.entries.keys()];
-					if (isForeignRepo(remotePaths)) {
-						throw new Error(`Repository ${repo.owner}/${repo.repo} already has unrelated files and no ${SYNC_MANIFEST_PATH}. Choose an empty repo or one created by LearnHarness.`);
-					}
-					const manifestEntry = tree.entries.get(SYNC_MANIFEST_PATH);
-					if (manifestEntry) {
-						remoteManifest = await fetchManifest(gh, repo.owner, repo.repo, manifestEntry, signal);
-						assertCompatibleManifest(remoteManifest, localSupportedFormats());
-					}
+					remoteManifest = await validateTreeManifest(gh, repo, tree, {
+						signal,
+						allowEmpty: () => canBootstrapEmptyTree(state, loadedBase.meta.commitSha),
+					});
 
 					let localKey = options.orphanReset?.key ?? (creds.encryptionKey ? Buffer.from(creds.encryptionKey, "base64") : undefined);
 					if (remoteManifest?.encryption?.enabled && !options.orphanReset && creds.pendingEncryptionKey &&
@@ -1507,6 +1520,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 							}
 						}
 					}
+				} else if (head.status !== "empty") {
+					throw new Error("Could not verify the current GitHub sync branch head.");
 				}
 
 				const { files: localFiles, warnings: scanWarnings, skippedPaths, waitingJobs, linkedPaths } = readLocalSnapshot(deps.learningDirectory);
@@ -1610,6 +1625,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 						}
 						throw error;
 					}
+					validatedManifestHead = committed.commitSha; // This commit contains the manifest we just wrote.
 					const hadPlaintext = state.hadPlaintextCommits || !encMeta || (head.status === "head" && !remoteManifest?.encryption?.enabled);
 					remoteCommitted = true;
 					recordPushedBase = () => {
@@ -1757,8 +1773,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 					keepLoadedCopies(new Set(), new Map());
 					// This device and GitHub agree, so that is the shared state. Without saving it, a base left
 					// behind by a push whose answer was lost keeps calling this device's own edit new.
-					// Not on the 304 shortcut (nothing was read) or an empty repository (nothing to agree with).
-					const baseMoved = head.status === "head" && Boolean(parentSha) && (
+					// Not on the 304 shortcut (nothing was read) or before the first upload (no manifest).
+					const baseMoved = head.status === "head" && remoteManifest !== null && Boolean(parentSha) && (
 						loadedBase.meta.commitSha !== parentSha ||
 						loadedBase.meta.matchesRemote !== !skippedLag ||
 						!sameFiles(plan.nextBase, loadedBase.files)
@@ -1767,7 +1783,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					writeState({
 						encryptionEnabled: Boolean(encryptionMeta),
 						hadPlaintextCommits: state.hadPlaintextCommits || (Boolean(parentSha) && !encryptionMeta),
-						remoteHeadSha: parentSha ?? state.remoteHeadSha,
+						remoteHeadSha: remoteManifest ? (parentSha ?? state.remoteHeadSha) : state.remoteHeadSha,
 						remoteEtag: skippedLag ? null : (head.etag ?? (parentSha === state.remoteHeadSha ? state.remoteEtag : null)),
 						remoteAhead: false,
 						lastSyncAt: now().toISOString(),
@@ -1844,6 +1860,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 						remoteCommitted = true;
 						finalCommitSha = committed.commitSha;
 						const pushedSha = committed.commitSha;
+						validatedManifestHead = pushedSha;
 						const hadPlaintext = state.hadPlaintextCommits || !encryptionMeta || (Boolean(parentSha) && !remoteManifest?.encryption?.enabled);
 						recordPushedBase = () => {
 							const { base, matchesRemote } = baseAfterPush(new Set(changedLocalPaths));
@@ -2046,8 +2063,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 				return { ahead: after.remoteAhead };
 			}
 			const ahead = head.status === "head" && Boolean(head.commitSha) && head.commitSha !== after.remoteHeadSha;
-			// The stored ETag must always describe remoteHeadSha: sync's 304 shortcut trusts it to mean
-			// "remote still equals our base". Keep the old one while the remote is ahead.
+			// Once there is a saved head, its ETag must describe that head: sync's 304 shortcut trusts it
+			// to mean "remote still equals our base". Keep the old one while the remote is ahead.
 			writeState(ahead ? { remoteAhead: true } : { remoteEtag: head.etag ?? null, remoteAhead: false });
 			return { ahead };
 		} catch (error) {
@@ -2203,18 +2220,22 @@ export function createSyncController(deps: SyncControllerDeps) {
 				if (err instanceof GitHubApiError && err.kind === "unauthorized") writeState({ tokenInvalid: true, lastError: err.message });
 				throw err;
 			}
+			const repo: SyncRepoConfig = { owner: info.owner, repo: info.repo, branch: info.defaultBranch };
 			let remoteEncrypted = false;
 			if (head.status === "head" && head.commitSha) {
 				const tree = await gh.fetchTree(info.owner, info.repo, head.commitSha, signal);
-				if (isForeignRepo([...tree.entries.keys()])) {
-					throw new Error(`Repository ${info.fullName} already contains non-LearnHarness files. Pick an empty private repo or one created by LearnHarness.`);
-				}
-				const manifestEntry = tree.entries.get(SYNC_MANIFEST_PATH);
-				if (manifestEntry) {
-					const manifest = await fetchManifest(gh, info.owner, info.repo, manifestEntry, signal);
-					assertCompatibleManifest(manifest, localSupportedFormats());
-					remoteEncrypted = Boolean(manifest.encryption?.enabled);
-				}
+				const manifest = await validateTreeManifest(gh, repo, tree, {
+					signal,
+					foreignMessage: `Repository ${info.fullName} already contains non-LearnHarness files. Pick an empty private repo or one created by LearnHarness.`,
+					allowEmpty: () => {
+						const state = readState();
+						const baseCommitSha = loadBase(repo).meta.commitSha;
+						return state.repo && repoKeyOf(state.repo) === repoKeyOf(repo)
+							? canBootstrapEmptyTree(state, baseCommitSha)
+							: !baseCommitSha;
+					},
+				});
+				remoteEncrypted = Boolean(manifest?.encryption?.enabled);
 			}
 			const isEmpty = head.status === "empty";
 			const locked = remoteEncrypted && !readCreds().encryptionKey;
@@ -2223,7 +2244,6 @@ export function createSyncController(deps: SyncControllerDeps) {
 			if (initialEncryption && !isEmpty && !locked) {
 				throw new Error("Repository already has data. Link it without the passphrase, then enable encryption.");
 			}
-			const repo: SyncRepoConfig = { owner: info.owner, repo: info.repo, branch: info.defaultBranch };
 			writeCreds({ firstUploadEncryption: isEmpty ? keptFirstUpload(initialEncryption) : undefined });
 			writeState({
 				repo,
@@ -2261,8 +2281,9 @@ export function createSyncController(deps: SyncControllerDeps) {
 				if (input.enabled) {
 					const pass = input.passphrase ?? "";
 					const gh = signedInClient();
-					const head = await gh.checkRefHead(state.repo.owner, state.repo.repo, state.repo.branch, undefined, opSignal);
-					const manifest = await remoteManifestAt(gh, state.repo, head, opSignal);
+					const repo = state.repo;
+					const head = await gh.checkRefHead(repo.owner, repo.repo, repo.branch, undefined, opSignal);
+					const manifest = await remoteManifestAt(gh, repo, head, opSignal, () => canBootstrapEmptyTree(state, loadBase(repo).meta.commitSha));
 					if (manifest?.encryption?.enabled) {
 						unlockWith(manifest.encryption, pass);
 						return { unlocked: true };
