@@ -75,6 +75,7 @@ If both computers got new replies before they synced, GitHub Sync sorts it out l
 - **Chats:** GitHub's copy stays. Yours becomes `Copy (<device name>): <title>`, listed in **Sync notes** with its own **Open copy** button.
 - **Knowledge graph:** additions from both sides merge. Deletions stick.
 - **Flashcards:** decks, cards and reviews merge. Schedules follow your latest review.
+- **Session notes:** if one computer's note only adds to the other's, the longer one stays. Otherwise the note keeps both texts: GitHub's first, then yours under your device name.
 - **Settings:** shared preferences merge. Each computer keeps its own models, API keys, provider and folders.
 - **Prompts:** GitHub's version stays. Yours lands next to it as `<name>.conflict-<device name>.md`.
 - **Edited on this computer, deleted on your other computer, or the reverse:** the edit wins.
@@ -91,7 +92,7 @@ If both sides already have files the first time you link, GitHub Sync copies you
 | `graph/` (not node positions) | Models, provider, dictation and file access settings |
 | `prompts/`, `themes/` | Other plugins and their data |
 | Shared parts of `settings.json` | Coding test runs, `debug/` |
-| Flashcards and core plugin settings | Running jobs, files over 45 MiB |
+| Flashcards, session notes and core plugin settings | Running jobs, files over 45 MiB |
 | | Your GitHub sign-in (`credentials.json`) |
 
 - GitHub Sync skips links (symlinks, junctions) and lists each link in **Sync notes**. Remove the link to sync it again.

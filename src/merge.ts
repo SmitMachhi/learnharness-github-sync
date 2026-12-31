@@ -64,6 +64,7 @@ export interface ResolutionNote {
 		| "merged-graph"
 		| "merged-settings"
 		| "merged-flashcards"
+		| "merged-note"
 		| "forked-chat"
 		| "kept-edited-over-delete"
 		| "saved-conflict-copy"
@@ -157,11 +158,28 @@ export function isAllowedSyncPath(raw: string): boolean {
 	) {
 		return UUID_RE.test(parts[3]!.slice(0, -3));
 	}
-	return false;
+	return isSessionNotePath(rel);
+}
+
+/** Session Notes keeps one Markdown note per lesson. Its editor reads the file when a note opens and checks
+ *  the revision before each save, so sync can write a note while the app runs. */
+export const SESSION_NOTES_DIR = "core-plugin-data/session-notes";
+
+export function isSessionNotePath(rel: string): boolean {
+	const prefix = `${SESSION_NOTES_DIR}/`;
+	return rel.startsWith(prefix) && rel.endsWith(".md") && SAFE_ID.test(rel.slice(prefix.length, -".md".length));
+}
+
+/** Both devices edited the note. A side that only added text to the other already holds everything. Otherwise
+ *  the note keeps both texts: the editor opens only `<sessionId>.md`, so a separate copy would never be seen. */
+function mergeSessionNote(local: string, remote: string, deviceName: string): string {
+	if (local.startsWith(remote)) return local;
+	if (remote.startsWith(local)) return remote;
+	return `${remote.trimEnd()}\n\n---\n\n**${deviceName.replace(/[^\p{L}\p{N} _.-]+/gu, " ").trim() || "device"}:**\n\n${local}`;
 }
 
 /** Folders that hold allowed files, one level at a time. Prompt folders nest to any depth and are checked apart. */
-const SYNCED_DIRS = new Set(["chats", "jobs", "themes", "core-plugin-data/flashcards/sources"]);
+const SYNCED_DIRS = new Set(["chats", "jobs", "themes", "core-plugin-data/flashcards/sources", SESSION_NOTES_DIR]);
 for (const file of [...GRAPH_LEDGERS, ...GRAPH_JSON_FILES, ...CORE_PLUGIN_SETTINGS, "core-plugin-data/flashcards/flashcards.json"]) {
 	const parts = file.split("/");
 	for (let i = 1; i < parts.length; i++) SYNCED_DIRS.add(parts.slice(0, i).join("/"));
@@ -1572,6 +1590,14 @@ export function planThreeWaySync(input: PlanSyncInput): SyncPlan {
 				resolutions.push({ path: rel, action: "merged-settings", label: humanLabelForPath(rel), detail: "Merged concurrent updates (remote kept on same-field collisions)." });
 				continue;
 			}
+			if (isSessionNotePath(rel)) {
+				const mergedBuf = Buffer.from(mergeSessionNote(lRaw.toString("utf8"), rRaw.toString("utf8"), input.deviceName));
+				if (!bufEqual(mergedBuf, lRaw)) localWrites.set(rel, mergedBuf);
+				if (!bufEqual(mergedBuf, rRaw)) remoteWrites.set(rel, mergedBuf);
+				nextBase.set(rel, mergedBuf);
+				resolutions.push({ path: rel, action: "merged-note", label: humanLabelForPath(rel), detail: "Both devices edited this note. It now holds both texts." });
+				continue;
+			}
 			// Text/Markdown files (prompts/*.md, flashcards/sources/*.md): keep remote + save local conflict copy when path allows it.
 			const ext = rel.endsWith(".md") ? ".md" : "";
 			const stem = ext ? rel.slice(0, -ext.length) : rel;
@@ -1647,6 +1673,7 @@ function humanLabelForPath(rel: string, content?: Buffer): string {
 		} catch { /* fallback below */ }
 		return "Lesson";
 	}
+	if (isSessionNotePath(rel)) return "Session note";
 	if (rel.startsWith("prompts/")) return `Prompt (${rel.slice("prompts/".length)})`;
 	if (rel.startsWith("themes/")) return `Theme (${rel.slice("themes/".length, -".json".length)})`;
 	return rel;

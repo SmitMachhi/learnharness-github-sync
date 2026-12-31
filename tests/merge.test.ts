@@ -37,6 +37,7 @@ describe("github-sync merge & policy", () => {
 		assert.equal(isAllowedSyncPath("core-plugin-data/flashcards/flashcards.json"), true);
 		assert.equal(isAllowedSyncPath("core-plugin-data/flashcards/sources/12345678-1234-1234-1234-123456789abc.md"), true);
 		assert.equal(isAllowedSyncPath("core-plugin-data/drawing-pad/settings.json"), true);
+		assert.equal(isAllowedSyncPath("core-plugin-data/session-notes/chat_abc123_4d5e6f.md"), true);
 
 		// Blocked security/ephemeral paths
 		assert.equal(isAllowedSyncPath("auth.json"), false);
@@ -46,6 +47,9 @@ describe("github-sync merge & policy", () => {
 		assert.equal(isAllowedSyncPath("core-plugin-data/coding-questions/test-runs/q1/run.js"), false);
 		assert.equal(isAllowedSyncPath("core-plugin-data/flashcards/usage.jsonl"), false);
 		assert.equal(isAllowedSyncPath("graph/positions.json"), false);
+		assert.equal(isAllowedSyncPath("core-plugin-data/session-notes/.note-1234.tmp"), false);
+		assert.equal(isAllowedSyncPath("core-plugin-data/session-notes/agents/x.md"), false);
+		assert.equal(isAllowedSyncPath("core-plugin-data/session-notes/../../auth.md"), false);
 		assert.equal(isAllowedSyncPath("debug/provider-events/c1.jsonl"), false);
 		assert.equal(isAllowedSyncPath("../auth.json"), false);
 		assert.equal(isAllowedSyncPath("C:\\Users\\alice\\chats\\c1.json"), false);
@@ -535,6 +539,37 @@ describe("github-sync when one chat splits in two", () => {
 				deviceName: "Laptop",
 			});
 			assert.deepEqual([...plan.localWrites.keys()], ["prompts/teacher.conflict-Laptop.md", "prompts/teacher.md"]);
+		});
+	});
+
+	describe("session notes", () => {
+		const NOTE = "core-plugin-data/session-notes/c1.md";
+		const plan = (base: string | null, local: string | null, remote: string | null) => {
+			const side = (text: string | null) => new Map(text === null ? [] : [[NOTE, buf(text)]]);
+			return planThreeWaySync({ base: side(base), local: side(local), remote: side(remote), deviceName: "Laptop" });
+		};
+
+		it("uploads a note GitHub does not have", () => {
+			assert.equal(plan(null, "# Limits", null).remoteWrites.get(NOTE)?.toString(), "# Limits");
+		});
+
+		it("pulls a note this device does not have", () => {
+			assert.equal(plan(null, null, "# Limits").localWrites.get(NOTE)?.toString(), "# Limits");
+		});
+
+		it("takes the longer text when one device only added to the other's", () => {
+			const p = plan("a", "a\nb\nc", "a\nb");
+			assert.equal(p.remoteWrites.get(NOTE)?.toString(), "a\nb\nc");
+			assert.equal(p.localWrites.has(NOTE), false);
+		});
+
+		it("keeps both texts in the one note the editor opens when both devices edited it", () => {
+			const p = plan("base", "local edit", "remote edit");
+			const merged = p.localWrites.get(NOTE)?.toString() ?? "";
+			assert.ok(merged.startsWith("remote edit") && merged.endsWith("local edit") && merged.includes("**Laptop:**"), merged);
+			assert.equal(p.remoteWrites.get(NOTE)?.toString(), merged);
+			assert.deepEqual([...p.localWrites.keys()], [NOTE]);
+			assert.equal(p.resolutions[0]?.action, "merged-note");
 		});
 	});
 

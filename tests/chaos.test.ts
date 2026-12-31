@@ -3179,6 +3179,62 @@ describe("3-device chaos simulator", () => {
 				assert.equal((JSON.parse(pushed.toString("utf8")) as { messages: unknown[] }).messages.length, 4, "stranded messages pushed at next launch");
 			});
 
+			it("pushes a session note that was edited with no other activity in the app", async () => {
+				const note = "core-plugin-data/session-notes/c1.md";
+				const server = createFakeGitHubServer();
+				const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-note-"));
+				const learning = path.join(root, "data");
+				const dataDirectory = path.join(root, "plugin-data");
+				fs.mkdirSync(path.join(learning, "core-plugin-data", "session-notes"), { recursive: true });
+				fs.mkdirSync(path.join(learning, "chats"), { recursive: true });
+				fs.mkdirSync(dataDirectory, { recursive: true });
+				cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+				fs.writeFileSync(path.join(learning, "chats", "c1.json"), chatJson(2));
+
+				const firstRun = createSyncController({
+					loadedCopies: createLoadedCopies(),
+					learningDirectory: learning,
+					dataDirectory,
+					dataFormats: { chat: 2, graph: 1, settings: 1 },
+					deviceName: "Laptop",
+					fetchImpl: server.fetchImpl,
+					isIdleFallback: () => true,
+					appActivity: () => 0,
+				});
+				await firstRun.connectPat("tok_note");
+				await firstRun.createAndLinkRepo("note-repo");
+				assert.equal((await firstRun.sync()).status, "synced");
+
+				const abort = new AbortController();
+				const network = mock.method(globalThis, "fetch", (input: unknown, init?: RequestInit) => server.fetchImpl(input as string, init as never));
+				mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+				const stop = activate({
+					signal: abort.signal,
+					dataDirectory,
+					learning: { directory: learning, listSessions: () => [] },
+					events: { on: () => () => {}, emit: () => {} },
+					handle: () => {},
+				} as unknown as PluginBackendContext);
+				cleanups.push(() => {
+					stop();
+					abort.abort();
+					mock.timers.reset();
+					network.mock.restore();
+				});
+				const pushed = async () => {
+					for (let i = 0; i < 40; i++) {
+						await new Promise((resolve) => setImmediate(resolve));
+						mock.timers.tick(1_000);
+						const text = server.headFiles("alice", "note-repo").get(note)?.toString("utf8");
+						if (text !== undefined) return text;
+					}
+					return undefined;
+				};
+				assert.equal(await pushed(), undefined, "no note yet");
+				fs.writeFileSync(path.join(learning, ...note.split("/")), "# Limits\n");
+				assert.equal(await pushed(), "# Limits\n");
+			});
+
 			it("does not run an extra sync at launch when only non-portable settings changed", async () => {
 				const server = createFakeGitHubServer();
 				const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-c10-noop-"));

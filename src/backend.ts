@@ -71,6 +71,8 @@ import {
 	isJobPath,
 	isPluginDataPath,
 	LOAD_ONCE_PATHS,
+	SESSION_NOTES_DIR,
+	isSessionNotePath,
 	isSettledJobContent,
 	MAX_BLOB_BYTES,
 	normalizeRelPath,
@@ -232,8 +234,8 @@ export interface FileStat {
  *  save their own files and tell nobody. The state when the watch starts is the baseline.
  *  `changed()` answers true once for each change. `reset(paths)` takes the current state of those
  *  files (all files without paths) as the baseline, for changes that sync made itself.
- *  Unreadable files count as missing. */
-export function createFileChangeWatch(paths: readonly string[], stat: (file: string) => FileStat | null) {
+ *  Unreadable files count as missing. `list` names files that come and go, such as one note per lesson. */
+export function createFileChangeWatch(fixedPaths: readonly string[], stat: (file: string) => FileStat | null, list: () => readonly string[] = () => []) {
 	const signatureOf = (file: string): string => {
 		try {
 			const found = stat(file);
@@ -242,21 +244,24 @@ export function createFileChangeWatch(paths: readonly string[], stat: (file: str
 			return "missing";
 		}
 	};
-	const seen = new Map<string, string>(paths.map((file) => [file, signatureOf(file)]));
+	const seen = new Map<string, string>([...fixedPaths, ...list()].map((file) => [file, signatureOf(file)]));
+	// A file seen before stays in the check, so its removal counts as a change.
+	const watched = (): Set<string> => new Set([...seen.keys(), ...list()]);
 	return {
 		changed(): boolean {
 			let any = false;
-			for (const file of paths) {
+			for (const file of watched()) {
 				const now = signatureOf(file);
-				if (now === seen.get(file)) continue;
+				if (now === (seen.get(file) ?? "missing")) continue;
 				seen.set(file, now);
 				any = true;
 			}
 			return any;
 		},
 		reset(only?: readonly string[]): void {
-			for (const file of only ?? paths) {
-				if (seen.has(file)) seen.set(file, signatureOf(file));
+			const files = watched();
+			for (const file of only ?? files) {
+				if (files.has(file)) seen.set(file, signatureOf(file));
 			}
 		},
 	};
@@ -2541,6 +2546,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 		} catch {
 			return null;
 		}
+	}, () => {
+		// The folder exists only once Session Notes is on. A read that fails now is tried again at the next check.
+		try { return fs.readdirSync(path.join(ctx.learning.directory, SESSION_NOTES_DIR)).map((name) => `${SESSION_NOTES_DIR}/${name}`).filter(isSessionNotePath); }
+		catch { return []; }
 	});
 	// A side question's answer streams with no busy flag, job file or event. Its saved question shows it.
 	const sideAnswers = hostControl ? null : createSideAnswerWatch(ctx.learning.directory, SIDE_ANSWER_MAX_MS);

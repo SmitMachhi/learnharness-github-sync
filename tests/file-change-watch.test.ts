@@ -24,6 +24,28 @@ describe("createFileChangeWatch", () => {
 		assert.equal(watch.changed(), false);
 	});
 
+	it("follows files that come and go, and ignores the ones sync wrote", () => {
+		const disk = fakeDisk({ "notes/a.md": { mtimeMs: 1, size: 1 } });
+		const names = ["notes/a.md"];
+		const watch = createFileChangeWatch([], disk.stat, () => names);
+		assert.equal(watch.changed(), false, "notes there at start are the baseline");
+
+		names.push("notes/b.md");
+		disk.set("notes/b.md", { mtimeMs: 2, size: 2 });
+		assert.equal(watch.changed(), true, "new note");
+		assert.equal(watch.changed(), false);
+
+		names.push("notes/c.md");
+		disk.set("notes/c.md", { mtimeMs: 3, size: 3 });
+		watch.reset(["notes/c.md"]);
+		assert.equal(watch.changed(), false, "a note sync pulled is not news");
+
+		names.shift();
+		disk.set("notes/a.md", null);
+		assert.equal(watch.changed(), true, "removed note");
+		assert.equal(watch.changed(), false);
+	});
+
 	it("reports one size change once", () => {
 		const disk = fakeDisk({ "cards.json": { mtimeMs: 10, size: 100 } });
 		const watch = createFileChangeWatch(["cards.json"], disk.stat);
